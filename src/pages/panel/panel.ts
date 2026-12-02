@@ -13,7 +13,7 @@ import { isCustomId } from '../../adapters/custom';
 import { isPageEvent } from '../../core/messages';
 import { loadCustomAdapters, loadProfile, loadSettings, onCustomAdaptersChanged, onProfileChanged } from '../shared/storage';
 import { toast } from '../shared/ui';
-import { state, setCustomDefs, adapterOverride, pickAdapter, applySections, tabStates, scrollPositions, working, resetPageState } from './state';
+import { state, customDefs, setCustomDefs, adapterOverride, pickAdapter, applySections, tabStates, scrollPositions, working, resetPageState } from './state';
 import { followSection } from './scroll';
 import { refreshSaved } from './flow';
 import { onFormSaving, showWriteback, takePendingSave, consumeSelfProfileWrite } from './writeback-ui';
@@ -60,6 +60,8 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
         }
       }
       if (b.openForms > s.openForms) {
+        state.selectedRecord.delete(s.key);
+        if (state.lastUndo?.sectionKey === s.key) state.lastUndo = undefined;
         for (const k of [...state.plans.keys()]) if (k.startsWith(s.key + ':')) state.plans.delete(k);
         // 表单收起 = 网站接受了保存：此时再询问是否存回档案
         const ps = takePendingSave(s.key);
@@ -77,10 +79,11 @@ async function init() {
   state.profile = await loadProfile();
   setCustomDefs(await loadCustomAdapters());
   onCustomAdaptersChanged((defs) => {
+    const previous = state.adapter && customDefs.find((d) => d.id === state.adapter?.id);
     setCustomDefs(defs);
     const before = state.adapter?.id;
     for (const [tab, id] of adapterOverride) if (isCustomId(id) && !defs.some((d) => d.id === id)) adapterOverride.delete(tab);
-    if (working()) return;
+    if (working() || (previous && defs.some((d) => d.id === previous.id && d.updatedAt === previous.updatedAt))) return;
     state.adapter = pickAdapter(state.url, state.tabId);
     if (state.adapter.id !== before || isCustomId(before)) resetPageState(state.scanned ? '适配器已更新，请重新扫描。' : '');
     render();

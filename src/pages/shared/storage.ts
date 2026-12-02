@@ -1,21 +1,24 @@
 // chrome.storage.local 读写（不使用 storage.sync）。
 import type { Profile } from '../../core/profile/types';
-import type { CustomAdapterDef } from '../../adapters/custom';
+import { mergeCustomDefs, type CustomAdapterDef } from '../../adapters/custom';
+import type { BackupExtras } from './backup';
 
 const PROFILE_KEY = 'profile';
 const SETTINGS_KEY = 'settings';
 const CUSTOM_KEY = 'customAdapters';
+export const SCHOOL_OPTION_PREFIX = 'schoolOption:';
 
 export interface Settings {
   allowOverwrite: boolean; // 默认 false：不覆盖已有值
-  highlightOnPage: boolean;
   /** 在网页上点“保存”时询问是否把页面内容存回档案 */
   writebackPrompt: boolean;
   /** 侧边栏跟随网页滚动到对应区块 */
   followPage: boolean;
+  /** 下拉的选项里找不到档案里的值时，允许（在逐次确认后）请大模型从选项里挑。默认关 */
+  aiEnumPick: boolean;
 }
 
-export const DEFAULT_SETTINGS: Settings = { allowOverwrite: false, highlightOnPage: true, writebackPrompt: true, followPage: true };
+export const DEFAULT_SETTINGS: Settings = { allowOverwrite: false, writebackPrompt: true, followPage: true, aiEnumPick: false };
 
 export async function loadProfile(): Promise<Profile | null> {
   const r = await chrome.storage.local.get(PROFILE_KEY);
@@ -24,6 +27,13 @@ export async function loadProfile(): Promise<Profile | null> {
 
 export async function saveProfile(p: Profile): Promise<void> {
   await chrome.storage.local.set({ [PROFILE_KEY]: p });
+}
+
+export async function restoreBackup(profile: Profile, extras: BackupExtras): Promise<void> {
+  const values: Record<string, unknown> = { ...extras.schoolOptions, [PROFILE_KEY]: profile };
+  if (extras.customAdapters.length) values[CUSTOM_KEY] = mergeCustomDefs(await loadCustomAdapters(), extras.customAdapters);
+  if (Object.keys(extras.settings).length) values[SETTINGS_KEY] = { ...(await loadSettings()), ...extras.settings };
+  await chrome.storage.local.set(values);
 }
 
 export async function loadSettings(): Promise<Settings> {

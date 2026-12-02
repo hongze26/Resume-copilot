@@ -4,12 +4,12 @@ import { migrateToCurrent, MigrationError } from '../../core/profile/migrate';
 import type { Profile } from '../../core/profile/types';
 import { canonicalJson, sameJson } from '../../core/profile/compare';
 import { validateProfile, type ValidationIssue } from '../../core/profile/validate';
+import { MAX_IMAGES, MAX_IMAGE_CHARS } from '../../core/resume/ai';
 import { applyParsed, COLLECTION_ZH, getIn, isEmptyValue, sameRecord } from '../../core/resume/apply';
 import { parseResumeText, type ParsedField, type ParsedRecord, type ParseResult } from '../../core/resume/parse';
 import { initAi } from './ai-settings';
-import { mergeCustomDefs } from '../../adapters/custom';
 import { packBackup, unpackBackup } from '../shared/backup';
-import { clearAll, loadCustomAdapters, loadProfile, loadSettings, onProfileChanged, saveCustomAdapters, saveProfile, saveSettings } from '../shared/storage';
+import { clearAll, loadCustomAdapters, loadProfile, loadSettings, onProfileChanged, restoreBackup, saveProfile } from '../shared/storage';
 import { clear, confirmDialog, downloadText, h, toast } from '../shared/ui';
 import { SECTIONS, type FieldSpec, type SectionSpec } from './form-spec';
 import sampleProfile from '../../../schema/sample-profile.json';
@@ -24,6 +24,8 @@ let selectionText = '';
 let lastFocused: HTMLInputElement | HTMLTextAreaElement | null = null;
 
 const formEl = document.getElementById('form')!;
+const customFieldsEl = document.getElementById('custom-fields')!;
+const profileFieldsEl = document.getElementById('profile-fields')!;
 const statusEl = document.getElementById('status')!;
 const sourceEl = document.getElementById('source-text')!;
 const sourceInfo = document.getElementById('source-info')!;
@@ -245,29 +247,29 @@ function renderArraySection(sec: SectionSpec): HTMLElement {
     card.addEventListener('toggle', () => openState.set(rid, (card as HTMLDetailsElement).open));
     wrap.append(card);
   });
-  wrap.append(
-    h(
-      'button',
-      {
-        type: 'button',
-        class: 'btn',
-        onclick: () => {
-          const rec: Obj = { id: newRecordId(sec.idPrefix ?? 'rec') };
-          if (sec.key === 'languages') rec.language = '英语';
-          if (sec.key === 'certificates') rec.status = 'obtained';
-          arr.push(rec);
-          openState.set(String(rec.id), true);
-          markDirty();
-          rerenderSection(sec);
-          // 定位到新加的这一条并聚焦第一个输入框（不跳回页面顶部）
-          const card = formEl.querySelector<HTMLElement>(`[data-rec="${CSS.escape(String(rec.id))}"]`);
-          card?.scrollIntoView({ block: 'center' });
-          card?.querySelector<HTMLElement>('input, select, textarea')?.focus({ preventScroll: true });
-        },
+  const addRecord = h(
+    'button',
+    {
+      type: 'button',
+      class: 'btn',
+      onclick: () => {
+        const rec: Obj = { id: newRecordId(sec.idPrefix ?? 'rec') };
+        if (sec.key === 'languages') rec.language = '英语';
+        if (sec.key === 'certificates') rec.status = 'obtained';
+        arr.push(rec);
+        openState.set(String(rec.id), true);
+        markDirty();
+        rerenderSection(sec);
+        // 定位到新加的这一条并聚焦第一个输入框（不跳回页面顶部）
+        const card = formEl.querySelector<HTMLElement>(`[data-rec="${CSS.escape(String(rec.id))}"]`);
+        card?.scrollIntoView({ block: 'center' });
+        card?.querySelector<HTMLElement>('input, select, textarea')?.focus({ preventScroll: true });
       },
-      `＋ 添加一条${sec.title}`,
-    ),
+    },
+    `＋ 添加一条${sec.title}`,
   );
+  if (sec.key === 'custom') wrap.prepend(addRecord);
+  else wrap.append(addRecord);
   return wrap;
 }
 
@@ -286,10 +288,7 @@ function buildSection(sec: SectionSpec): HTMLElement {
 /** 只重绘一个栏目，并保持页面滚动位置（之前整页重绘会让页面跳回顶部）。 */
 function rerenderSection(sec: SectionSpec) {
   const y = window.scrollY;
-  const old = document.getElementById(`sec-${sec.key}`);
-  const fresh = buildSection(sec);
-  if (old) old.replaceWith(fresh);
-  else formEl.append(fresh);
+  document.getElementById(`sec-${sec.key}`)?.replaceWith(buildSection(sec));
   markAutoFilled();
   window.scrollTo({ top: y, behavior: 'instant' as ScrollBehavior });
 }
@@ -298,12 +297,14 @@ function renderForm() {
   const y = window.scrollY;
   // 先固定高度再替换，避免内容清空瞬间页面变短导致滚动位置被截断
   formEl.style.minHeight = `${formEl.offsetHeight}px`;
-  clear(formEl);
+  clear(customFieldsEl);
+  clear(profileFieldsEl);
   const nav = document.getElementById('nav')!;
   clear(nav);
   for (const sec of SECTIONS) {
     nav.append(h('a', { href: `#sec-${sec.key}` }, sec.title));
-    formEl.append(buildSection(sec));
+    const target = sec.key === 'custom' ? customFieldsEl : profileFieldsEl;
+    target.append(buildSection(sec));
   }
   formEl.style.minHeight = '';
   markAutoFilled();
@@ -514,14 +515,24 @@ async function doReview() {
 }
 
 async function doExport() {
-  if (!saved) {
+  if (dirty) {
+    toast('请先保存档案，再导出备份', 'warn');
+    return;
+  }
+  const profile = saved;
+  if (!profile) {
     toast('还没有保存的档案', 'warn');
     return;
   }
-  const ok = await confirmDialog('导出备份', '备份文件包含档案、定制适配器和设置，是明文 JSON，含有你的个人敏感信息。请只保存在自己的电脑或 U 盘里，不要发给别人或上传到网上。', '我知道了，导出');
+  const ok = await confirmDialog('导出备份', '备份包含档案、定制适配器、侧边栏设置和已记住的学校或专业选项。文件是明文 JSON，含有个人信息，请妥善保管。', '我知道了，导出');
   if (!ok) return;
-  const backup = packBackup(saved, await loadCustomAdapters(), await loadSettings());
-  downloadText(`网申档案-备份-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(backup, null, 2));
+  try {
+    const [adapters, settings, stored] = await Promise.all([loadCustomAdapters(), loadSettings(), chrome.storage.local.get(null)]);
+    const backup = packBackup(profile, adapters, settings, stored);
+    downloadText(`网申档案-备份-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(backup, null, 2));
+  } catch (e) {
+    toast(`导出失败：${e instanceof Error ? e.message : String(e)}`, 'error');
+  }
 }
 
 function diffPaths(a: unknown, b: unknown, prefix = '', out: string[] = []): string[] {
@@ -539,7 +550,7 @@ function diffPaths(a: unknown, b: unknown, prefix = '', out: string[] = []): str
 }
 
 async function importProfile(raw: unknown, source: string) {
-  // 备份文件除档案外还带着定制适配器和设置；先拆开，档案部分照常迁移和校验
+  // 拆开备份文件，档案部分照常迁移和校验。
   const { profile: obj, extras } = unpackBackup(raw);
   let migrated: Profile;
   let from = 1;
@@ -560,18 +571,30 @@ async function importProfile(raw: unknown, source: string) {
   }
   const diffs = diffPaths(saved ?? emptyProfile(), migrated);
   const summary = [...new Set(diffs.map((d) => pathLabel(d).split(' · ')[0].replace(/ 第 \d+ 条$/, '')))];
+  const settingsCount = Object.keys(extras.settings).length;
+  const optionsCount = Object.keys(extras.schoolOptions).length;
+  const changes = [
+    extras.customAdapters.length ? `定制适配器 ${extras.customAdapters.length} 个（${extras.customAdapters.map((d) => d.name).join('、')}）` : '',
+    settingsCount ? `侧边栏设置 ${settingsCount} 项` : '',
+    optionsCount ? `学校或专业选项 ${optionsCount} 项` : '',
+  ].filter(Boolean);
   const ok = await confirmDialog(
     '替换当前档案？',
-    `${source}${from < 1 ? `（已从旧版本 v${from} 升级）` : ''}\n将有变化的部分：${summary.length ? summary.join('、') : '无'}\n导入后会替换当前档案。${extras.customAdapters.length ? `\n备份里还有 ${extras.customAdapters.length} 个定制适配器（${extras.customAdapters.map((d) => d.name).join('、')}），会一并恢复；本机已有的其他适配器保留。` : ''}`,
+    `${source}${from < 1 ? `（已从旧版本 v${from} 升级）` : ''}\n将有变化的部分：${summary.length ? summary.join('、') : '无'}\n导入后会替换当前档案${dirty ? '，当前未保存的修改也会被替换' : ''}。${changes.length ? `\n同时恢复：${changes.join('、')}。同名设置和同一条记录以备份为准，其他项目保留。` : ''}`,
     '替换',
     true,
   );
   if (!ok) return;
   migrated.meta.updatedAt = new Date().toISOString();
   if (from < 1) migrated.meta.reviewedAt = null;
-  await writeProfile(migrated);
-  if (extras.customAdapters.length) await saveCustomAdapters(mergeCustomDefs(await loadCustomAdapters(), extras.customAdapters));
-  if (Object.keys(extras.settings).length) await saveSettings({ ...(await loadSettings()), ...extras.settings });
+  selfWrite = canonicalJson(migrated);
+  try {
+    await restoreBackup(migrated, extras);
+  } catch (e) {
+    selfWrite = '';
+    toast(`导入失败：${e instanceof Error ? e.message : String(e)}`, 'error', 6000);
+    return;
+  }
   saved = migrated;
   draft = structuredClone(migrated);
   dirty = false;
@@ -707,6 +730,16 @@ function showParsePreview(r: ParseResult) {
   if (!r.fields.length && !r.records.length) {
     body.append(h('div', { class: 'banner banner-warn' }, '没有识别出可以填入的内容。可以在左侧原文中选中文字，用字段旁的“← 填入”手动填写。'));
   }
+  if (r.dropped?.length) {
+    body.append(
+      h(
+        'details',
+        { class: 'small parse-dropped', 'data-testid': 'parse-dropped' },
+        h('summary', { class: 'warn-text' }, `有 ${r.dropped.length} 项没有填入（格式不对，或在原文里找不到依据），需要的话请手动填写`),
+        h('ul', {}, ...r.dropped.map((d) => h('li', {}, d))),
+      ),
+    );
+  }
   if (r.unparsed.length) {
     body.append(
       h('details', { class: 'small' }, h('summary', {}, `没有归入字段的行（${r.unparsed.length}），需要的话请手动填写`), h('pre', { class: 'source-pre' }, r.unparsed.join('\n'))),
@@ -749,27 +782,92 @@ function showParsePreview(r: ParseResult) {
   dlg.showModal();
 }
 
+/** 左栏显示可对照的文字；疑似证件号、手机号标红。 */
+async function showSource(text: string, info: string, warning?: string) {
+  const { sensitiveRanges } = await import('./resume-parse');
+  sourceInfo.textContent = info;
+  clear(sourceEl);
+  if (warning) sourceEl.append(h('div', { class: 'banner banner-warn' }, warning));
+  const pre = h('pre', { class: 'source-pre', 'data-testid': 'source-pre' });
+  let pos = 0;
+  for (const [s, e] of sensitiveRanges(text)) {
+    if (s < pos) continue;
+    pre.append(text.slice(pos, s), h('mark', { class: 'sensitive', title: '可能是证件号或手机号：不会自动写入档案，请自行核对后复制' }, text.slice(s, e)));
+    pos = e;
+  }
+  pre.append(text.slice(pos));
+  sourceEl.append(pre);
+  (document.getElementById('btn-reparse') as HTMLButtonElement | null)?.removeAttribute('hidden');
+}
+
+// ---------------- 截图 / 补充内容识别 ----------------
+
+function initQuick(ai: Awaited<ReturnType<typeof initAi>>, pending: { extra: string }) {
+  const list = document.getElementById('shot-list')!;
+  const textEl = document.getElementById('quick-text') as HTMLTextAreaElement;
+  const fileEl = document.getElementById('shot-file') as HTMLInputElement;
+  const runBtn = document.getElementById('quick-run') as HTMLButtonElement;
+  const cancelBtn = document.getElementById('quick-cancel') as HTMLButtonElement;
+  const status = document.getElementById('quick-status')!;
+  let shots: string[] = [];
+  const say = (msg: string) => (status.textContent = msg);
+  const render = () => {
+    clear(list);
+    shots.forEach((src, i) => list.append(h('span', { class: 'shot-item' }, h('img', { src, alt: `截图 ${i + 1}` }), h('button', { type: 'button', title: '移除这张截图', 'aria-label': `移除截图 ${i + 1}`, onclick: () => { shots = shots.filter((_, j) => j !== i); render(); } }, '×'))));
+  };
+  const add = async (files: File[]) => {
+    for (const f of files) {
+      if (!['image/png', 'image/jpeg', 'image/webp'].includes(f.type)) { say(`${f.name || '这个文件'} 不是 PNG、JPG 或 WebP 图片`); continue; }
+      if (shots.length >= MAX_IMAGES) { say(`一次最多 ${MAX_IMAGES} 张截图`); break; }
+      const url = await new Promise<string>((resolve, reject) => {
+        const fr = new FileReader();
+        fr.onload = () => resolve(String(fr.result));
+        fr.onerror = () => reject(fr.error);
+        fr.readAsDataURL(f);
+      }).catch(() => '');
+      if (!url) { say('图片读取失败'); continue; }
+      if (shots.reduce((n, u) => n + u.length, url.length) > MAX_IMAGE_CHARS) { say('截图总大小超出限制，请减少张数或裁剪后再试'); break; }
+      shots = [...shots, url];
+      say(`已加入 ${shots.length} 张截图，点“识别并生成”。截图只在本页内存里，不会保存。`);
+    }
+    render();
+  };
+  fileEl.addEventListener('change', () => { void add([...(fileEl.files ?? [])]); fileEl.value = ''; });
+  // 在页面任何位置粘贴图片都收下；粘贴文字不受影响
+  document.addEventListener('paste', (e) => {
+    const files = [...(e.clipboardData?.files ?? [])].filter((f) => f.type.startsWith('image/'));
+    if (!files.length) return;
+    e.preventDefault();
+    void add(files);
+  });
+  cancelBtn.addEventListener('click', ai.abort);
+  runBtn.addEventListener('click', () => {
+    const extra = textEl.value.trim();
+    if (!shots.length && !extra) { say('请先粘贴截图或写几行补充内容'); return; }
+    if (!shots.length) {
+      // 只有文字：本机规则识别，不联网
+      lastParse = parseResumeText(extra);
+      void showSource(extra, '你写的补充内容。已在本机识别；识别不全时可展开下方“大模型辅助识别（API）”再识别，或选中文字后点字段旁的“← 填入”。');
+      say(lastParse.fields.length || lastParse.records.length ? '已在本机识别，请在预览里核对。' : '本机规则没有识别出内容：写成“字段名：内容”一行一项更容易识别，或改用大模型识别。');
+      showParsePreview(lastParse);
+      return;
+    }
+    const sent = shots;
+    pending.extra = extra;
+    ai.start({ text: extra, images: sent, say, busy: (on) => { runBtn.disabled = on; cancelBtn.hidden = !on; }, stale: () => shots !== sent || textEl.value.trim() !== extra });
+  });
+}
+
 async function doParse(file: File) {
   lastParse = null;
   document.getElementById('btn-reparse')!.hidden = true;
   sourceInfo.textContent = '正在提取文字…';
   clear(sourceEl);
   try {
-    const { extractText, sensitiveRanges } = await import('./resume-parse');
+    const { extractText } = await import('./resume-parse');
     const r = await extractText(file);
-    sourceInfo.textContent = `${file.name}${r.pages ? ` · ${r.pages} 页` : ''}。已自动识别；也可以选中文字后点右侧字段旁的“← 填入”。文件不会被保存。`;
     lastParse = parseResumeText(r.text);
-    (document.getElementById('btn-reparse') as HTMLButtonElement | null)?.removeAttribute('hidden');
-    if (r.warning) sourceEl.append(h('div', { class: 'banner banner-warn' }, r.warning));
-    const pre = h('pre', { class: 'source-pre', 'data-testid': 'source-pre' });
-    let pos = 0;
-    for (const [s, e] of sensitiveRanges(r.text)) {
-      if (s < pos) continue;
-      pre.append(r.text.slice(pos, s), h('mark', { class: 'sensitive', title: '可能是证件号或手机号：不会自动写入档案，请自行核对后复制' }, r.text.slice(s, e)));
-      pos = e;
-    }
-    pre.append(r.text.slice(pos));
-    sourceEl.append(pre);
+    await showSource(r.text, `${file.name}${r.pages ? ` · ${r.pages} 页` : ''}。已自动识别；也可以选中文字后点字段旁的“← 填入”。文件不会被保存。`, r.warning);
     if (lastParse && !r.warning) showParsePreview(lastParse);
   } catch (e) {
     sourceInfo.textContent = e instanceof Error ? e.message : String(e);
@@ -835,7 +933,13 @@ async function init() {
   renderForm();
   renderStatus();
   markReady();
-  void initAi(() => sourceEl.querySelector('pre')?.textContent ?? '', (r) => { lastParse = r; showParsePreview(r); });
+  const pending = { extra: '' };
+  void initAi(() => sourceEl.querySelector('pre')?.textContent ?? '', (r, transcript) => {
+    lastParse = r;
+    // 截图识别：把模型转写的文字放到左栏，供对照截图和手动“← 填入”
+    if (transcript !== undefined) void showSource(pending.extra ? `${transcript}\n\n【你补充的内容】\n${pending.extra}` : transcript, '大模型从截图转写的文字，可能有错字，请对照截图核对。截图不会被保存。');
+    showParsePreview(r);
+  }).then((ai) => initQuick(ai, pending));
   formEl.addEventListener('submit', (e) => e.preventDefault());
   document.getElementById('btn-save')!.addEventListener('click', () => void doSave());
   document.getElementById('btn-review')!.addEventListener('click', () => void doReview());

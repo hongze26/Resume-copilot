@@ -22,11 +22,12 @@ export async function resolveTab(): Promise<void> {
   } catch {
     t = undefined;
   }
+  const previousTab = state.tabId;
   state.tabId = t?.id;
   // 没有“读取标签页网址”的权限时 url 为空（浏览器的限制）：此时不能当成“没有适配器的网站”处理
   state.url = t?.url ?? t?.pendingUrl ?? '';
   state.urlBlocked = !!t && !state.url;
-  state.adapter = pickAdapter(state.url, state.tabId);
+  if (!state.scanned || previousTab !== state.tabId) state.adapter = pickAdapter(state.url, state.tabId);
 }
 
 /** 在用户点击中申请“读取标签页网址”（可选权限，只申请一次）。 */
@@ -67,7 +68,7 @@ export async function activateTab() {
   state.tabId = tab.id;
   state.url = tab.url ?? tab.pendingUrl ?? '';
   state.urlBlocked = !state.url;
-  state.adapter = pickAdapter(state.url, state.tabId);
+  if (!state.scanned) state.adapter = pickAdapter(state.url, state.tabId);
   render();
   window.scrollTo(0, scrollPositions.get(tab.id) ?? 0);
 }

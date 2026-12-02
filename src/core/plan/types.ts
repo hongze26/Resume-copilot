@@ -40,6 +40,8 @@ export interface FieldDescriptor {
   optionsPartial?: boolean;
   datePrecision?: 'year' | 'month' | 'day'; // probe 得到的日期面板粒度
   hasPresentOption?: boolean; // 结束时间是否有“至今”
+  /** 这一栏需要本人完成（日历、地区面板、上传、声明）时的说明；有它就不出填写计划 */
+  manualNote?: string;
   visible: boolean;
 }
 
@@ -106,12 +108,16 @@ export interface PlanItem {
   value?: FillValue; // 高置信时的写入值
   display?: string; // 值的显示文字
   candidates?: Candidate[]; // 中置信：用户必须选定
-  needsDetail?: 'day'; // 日期需要用户补充“日”
+  needsDetail?: 'day' | 'option';
   skipReason?: SkipReason;
   sensitivity: Sensitivity;
   longtext?: boolean;
   dependency?: boolean; // 会改变字段集合（学历等），先执行并重新扫描
   derived?: boolean;
+  /** 档案里这一项的纯文字（日期写成 2024-09-01），供本人在网页上自己填时复制。只在侧边栏使用，不发给网页。 */
+  copyText?: string;
+  /** copyText 在侧边栏上的显示（证件号等打码）；没有时直接显示 copyText */
+  copyLabel?: string;
   order: number;
   score?: number;
   kind: FieldDescriptor['kind'];

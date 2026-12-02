@@ -4,11 +4,13 @@ import { diagnose } from './diag';
 import { execute, undo } from './exec';
 import { snapshot } from './drivers';
 import { norm } from '../core/normalize/text';
+import { sanitizeHints } from '../core/platform-hints';
+import { platformInfo, setCustomHints } from './platform';
 import { isVisible, text } from './dom';
-import { clearMarks, mark } from './overlay';
 import { probe } from './probe';
-import { describeFormWithValues, frameStats, registry, scan } from './scan';
-import { resumeSectionTitles, siteDomFor, type SiteDom } from './site';
+import { describeFormWithValues, frameStats, relocate, scan } from './scan';
+import { flash } from './overlay';
+import { hasInlineGroups, resumeSectionTitles, siteDomFor, type SiteDom } from './site';
 
 declare const __VERSION__: string;
 
@@ -99,6 +101,7 @@ if (!w[FLAG]) {
       case 'rc/ping':
         return { ok: true, type: 'rc/ping', version: MSG_VERSION };
       case 'rc/scan': {
+        setCustomHints(sanitizeHints(req.hints));
         currentSite = siteDomFor(req.adapterId);
         const fields = scan(currentSite, { sectionKey: req.sectionKey });
         const generic = currentSite.id === 'generic';
@@ -110,6 +113,8 @@ if (!w[FLAG]) {
           url: location.href,
           frames: frameStats(),
           pageSections: generic ? resumeSectionTitles() : undefined,
+          platform: generic ? platformInfo() : undefined,
+          inlineGroups: generic ? hasInlineGroups() : undefined,
         };
       }
       case 'rc/probe':
@@ -138,21 +143,26 @@ if (!w[FLAG]) {
         const r = await site.openForm(s);
         return { ok: true, type: 'rc/open-form', status: r.status };
       }
-      case 'rc/highlight':
-        for (const m of req.marks) {
-          const reg = registry.get(m.key);
-          if (reg) mark(reg.el, m.state, m.note);
-        }
-        return { ok: true, type: 'rc/highlight' };
-      case 'rc/clear-highlight':
-        clearMarks();
-        return { ok: true, type: 'rc/highlight' };
       case 'rc/scroll-to': {
         const site = siteDomFor(req.adapterId);
         const s = site.findSections().find((x) => x.key === req.sectionKey);
         s?.el.scrollIntoView({ behavior: 'smooth', block: 'start' });
         lastInView = req.sectionKey;
         return { ok: true, type: 'rc/scroll-to' };
+      }
+      case 'rc/locate': {
+        let el: Element | null | undefined = relocate(currentSite, req.fieldKey);
+        if (!el?.isConnected) return { ok: true, type: 'rc/locate', found: false };
+        // 隐藏的输入框（单选、被组件盖住的 input）：往上找第一个看得见的外框
+        for (let i = 0; el && i < 6; i++) {
+          const r = el.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0) break;
+          el = el.parentElement;
+        }
+        if (!el) return { ok: true, type: 'rc/locate', found: false };
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        flash(el);
+        return { ok: true, type: 'rc/locate', found: true };
       }
       case 'rc/read-form': {
         const site = siteDomFor(req.adapterId);

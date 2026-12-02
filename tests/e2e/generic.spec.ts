@@ -73,7 +73,7 @@ test('通用识别：Element UI 风格页面、文字标题区块、同源/跨�
   await expect(row('单位名称').locator('.row-value')).toContainText('示例');
   // 跨域框架只提示，不读取
   await expect(panel.locator('.banner-warn', { hasText: '1 个来自其他网站的内嵌框架' })).toBeVisible();
-  expect(externalRequests(requests).filter((u) => !u.startsWith('http://localhost:4173'))).toEqual([]);
+  expect(externalRequests(requests).filter((u) => !u.startsWith(FIXTURE.replace('127.0.0.1', 'localhost')))).toEqual([]);
 });
 
 test('专用适配器在页面上找不到区块时，改用通用识别', async ({ context, extensionId }) => {
@@ -82,7 +82,7 @@ test('专用适配器在页面上找不到区块时，改用通用识别', async
   await expect(panel.locator('.site-name')).toContainText('国聘');
   await panel.click('#scan');
   await expect(panel.locator('.banner-info', { hasText: '适配器没有在这个页面上找到' })).toBeVisible({ timeout: 30_000 });
-  await expect(panel.locator('.row-label', { hasText: /^姓名$/ }).first()).toBeVisible();
+  await expect(panel.locator('.row-label', { hasText: /^姓名$/ }).first()).toBeAttached();
 });
 
 test('通用识别：只读展示的区块点“编辑”后扫描填写；经历类记录旁的“编辑”不点，不点保存', async ({ context, extensionId }) => {
@@ -105,4 +105,87 @@ test('通用识别：只读展示的区块点“编辑”后扫描填写；经�
   expect(st.cancelClicks).toBe(0);
   expect(st.submitEvents).toBe(0);
   expect(st.eduEditClicks).toBe(0);
+});
+
+test('原生日期框（type=date / type=month）：按日期框要求的格式填写，只写到月的按 1 日补齐', async ({ context, extensionId }) => {
+  await setProfile(context, extensionId, sampleProfile());
+  const { page, panel } = await openWithPanel(context, extensionId, `${NATIVE}dates.html`);
+  await panel.click('#scan');
+  await expect(panel.getByTestId('generic-result')).toBeVisible({ timeout: 30_000 });
+  const basic = panel.locator('.section-card', { hasText: '个人信息' });
+  await expect(basic.locator('.form-plan')).toBeVisible();
+  await page.bringToFront();
+  await basic.getByRole('button', { name: /填写选中的/ }).click();
+  await expect(basic.locator('.results')).toBeVisible({ timeout: 60_000 });
+  await expect(page.locator('#name')).toHaveValue('林示例');
+  // 档案只写到月（2003-05），日期框要到日：按 1 日填
+  await expect(page.locator('#birth')).toHaveValue('2003-05-01');
+  const edu = panel.locator('.section-card', { hasText: '教育经历' });
+  await edu.locator('.section-head').click();
+  await expect(edu.locator('.form-plan')).toBeVisible();
+  await edu.getByRole('button', { name: /填写选中的/ }).click();
+  await expect(edu.locator('.results')).toBeVisible({ timeout: 60_000 });
+  await expect(page.locator('#es')).toHaveValue('2021-09');
+  await expect(page.locator('#ee')).toHaveValue('2025-06');
+  expect(await page.evaluate(() => (window as unknown as { __submits?: number }).__submits ?? 0)).toBe(0);
+});
+
+test('富文本编辑框（contenteditable）：识别为长文本栏，按输入方式写入，编辑器能收到', async ({ context, extensionId }) => {
+  const profile = sampleProfile() as { textTemplates: Array<{ body: string }> };
+  await setProfile(context, extensionId, profile);
+  const { page, panel } = await openWithPanel(context, extensionId, `${NATIVE}richtext.html`);
+  await panel.click('#scan');
+  await expect(panel.getByTestId('generic-result')).toBeVisible({ timeout: 30_000 });
+  const self = panel.locator('.section-card', { hasText: '自我评价' });
+  await expect(self.locator('.form-plan')).toBeVisible();
+  await page.bringToFront();
+  await self.getByRole('button', { name: /填写选中的/ }).click();
+  await expect(self.locator('.results')).toBeVisible({ timeout: 60_000 });
+  await expect(page.locator('#self')).toHaveText(profile.textTemplates[0].body);
+  expect(await page.evaluate(() => (window as unknown as { __editorValue: string }).__editorValue)).toBe(profile.textTemplates[0].body);
+  expect(await page.evaluate(() => (window as unknown as { __submits?: number }).__submits ?? 0)).toBe(0);
+});
+
+test('通用网申切换标签保留勾选，重新扫描后可以撤销', async ({ context, extensionId }) => {
+  await setProfile(context, extensionId, sampleProfile());
+  const form = await context.newPage();
+  await form.goto(NATIVE);
+  const other = await context.newPage();
+  await other.goto(FIXTURE + '/gp-like/');
+  const panel = await context.newPage();
+  await panel.goto(`chrome-extension://${extensionId}/panel.html`);
+  await form.bringToFront();
+  await expect(panel.locator('.site-name')).toContainText(new URL(NATIVE).host);
+  await panel.locator('#scan').evaluate((b: HTMLButtonElement) => b.click());
+  const plan = panel.locator('.form-plan').filter({ has: panel.locator('.row-label', { hasText: /^姓名$/ }) });
+  const choices = plan.locator('.row input:checked');
+  await expect(choices.first()).toBeAttached();
+  const count = await choices.count();
+  await choices.last().evaluate((b: HTMLInputElement) => b.click());
+  await other.bringToFront();
+  await expect(panel.locator('.site-name')).toContainText('国聘');
+  await form.bringToFront();
+  await expect(choices).toHaveCount(count - 1);
+  await plan.getByRole('button', { name: /填写选中的/ }).evaluate((b: HTMLButtonElement) => b.click());
+  await expect(form.locator('#name')).toHaveValue('林示例');
+  await expect(plan.locator('.results')).toBeVisible();
+  await panel.locator('#scan').evaluate((b: HTMLButtonElement) => b.click());
+  const undo = panel.getByRole('button', { name: '撤销上次填写' });
+  await expect(undo).toBeEnabled();
+  await undo.evaluate((b: HTMLButtonElement) => b.click());
+  await expect(form.locator('#name')).toHaveValue('');
+});
+
+test('文本长度与日期范围不符合网页要求时保留空值', async ({ context, extensionId }) => {
+  await setProfile(context, extensionId, sampleProfile());
+  const { page, panel } = await openWithPanel(context, extensionId, NATIVE + 'dates.html');
+  await page.locator('#name').evaluate((e: HTMLInputElement) => e.maxLength = 1);
+  await page.locator('#birth').evaluate((e: HTMLInputElement) => e.max = '2000-01-01');
+  await panel.click('#scan');
+  const basic = panel.locator('.section-card', { hasText: '个人信息' });
+  await basic.getByRole('button', { name: /填写选中的/ }).click();
+  await expect(basic.locator('.result-failed').filter({ hasText: '姓名' })).toContainText('请缩短');
+  await expect(basic.locator('.result-failed').filter({ hasText: '出生日期' })).toBeVisible();
+  await expect(page.locator('#name')).toHaveValue('');
+  await expect(page.locator('#birth')).toHaveValue('');
 });

@@ -146,3 +146,13 @@ describe('计划生成', () => {
     expect(plan[0].candidates?.map((c) => c.display)).toEqual(['研究生']);
   });
 });
+
+it('普通学校下拉遇到相近校名时要求本人选择', () => {
+  const profile = sampleProfile();
+  const record = { ...profile.education[0], school: '华东理工大学' };
+  const [item] = buildPlan([fd({ label: '学校名称', section: '教育经历', kind: 'native-select', options: ['华南理工大学'] })],
+    { profile, collection: 'education', record });
+  expect(item.needsDetail).toBe('option');
+  expect(item.value).toBeUndefined();
+  expect(item.candidates?.[0].display).toBe('华南理工大学');
+});

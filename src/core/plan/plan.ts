@@ -9,6 +9,7 @@ import { coreLabel, norm } from '../normalize/text';
 import { bestMatch, levelFromScore, type MatchEvidence } from '../matcher/score';
 import { guessCollection, RULES_BY_KEY, type PathRule } from '../matcher/semantic';
 import type { CustomField, EducationRecord, Profile, RecordCollection, Region, Sensitivity } from '../profile/types';
+import { maskIdNumber } from '../profile/mask';
 import type { Candidate, FieldDescriptor, FillValue, Level, PlanItem, SkipReason } from './types';
 
 export interface PlanContext {
@@ -143,7 +144,7 @@ interface ValueOutcome {
   candidates?: Candidate[];
   skipReason?: SkipReason;
   reasons: string[];
-  needsDetail?: 'day';
+  needsDetail?: PlanItem['needsDetail'];
   longtext?: boolean;
   derived?: boolean;
 }
@@ -182,7 +183,7 @@ function enumOutcome(
         reasons: [`${m.why}（${m.candidates.join('、')}），先选第一个，可在上面改`],
       };
     case 'none':
-      return { level: 'skip', skipReason: 'no-option', reasons: [`档案里是“${display}”，网页的选项里没有它`] };
+      return { level: 'skip', skipReason: 'no-option', display, reasons: [`档案里是“${display}”，网页的选项里没有它`] };
     case 'unknown':
       if (f.kind === 'radio' || f.kind === 'radio-button') return { level: 'skip', skipReason: 'no-option', reasons: ['没读到这一栏有哪些选项'] };
       return {
@@ -325,6 +326,18 @@ function rankOutcome(f: FieldDescriptor, raw: string, options?: string[]): Value
 function valueFor(rule: PathRule, raw: unknown, f: FieldDescriptor, fr: FieldRule | undefined, ctx: PlanContext, record?: Record<string, unknown>): ValueOutcome {
   const options = f.options ?? fr?.knownOptions;
   const partial = f.options ? !!f.optionsPartial : !!fr?.optionsPartial || !fr?.knownOptions;
+  if ((rule.key === 'education.school' || rule.key === 'education.major') && isChoice(f.kind)) {
+    const name = String(raw);
+    if (f.kind === 'remote-select') {
+      return { level: 'high', value: { t: 'remote-option', query: name, accept: [name] }, display: name, reasons: ['搜索完整名称，选择唯一同名候选'] };
+    }
+    const outcome = enumOutcome(f, [name], name, rule.sensitivity, options, partial);
+    if (outcome.level === 'medium') {
+      outcome.needsDetail = 'option';
+      outcome.reasons = ['网页选项与档案名称不完全一致，请选择后再填写'];
+    }
+    return outcome;
+  }
   switch (rule.valueType) {
     case 'manual':
       return { level: 'skip', skipReason: 'manual', reasons: [fr?.manual ?? rule.manualNote ?? '需要本人完成'] };
@@ -415,14 +428,8 @@ function valueFor(rule: PathRule, raw: unknown, f: FieldDescriptor, fr: FieldRul
         reasons: [`搜索“${last}”，只选择路径以“${segs.join('/')}”结尾且唯一的一项`],
       };
     }
-    case 'school': {
-      const school = String(raw);
-      if (f.kind === 'remote-select') {
-        return { level: 'high', value: { t: 'remote-option', query: school, accept: [school] }, display: school, reasons: ['输入完整校名，在弹出的候选里点名字一样的那个'] };
-      }
-      if (isChoice(f.kind)) return enumOutcome(f, [school], school, rule.sensitivity, options, partial);
-      return { level: 'high', value: { t: 'text', text: school }, display: school, reasons: [] };
-    }
+    case 'school':
+      return { level: 'high', value: { t: 'text', text: String(raw) }, display: String(raw), reasons: [] };
     case 'certificate':
       return certificateOutcome(f, String(raw), record);
     case 'regions': {
@@ -449,6 +456,53 @@ function valueFor(rule: PathRule, raw: unknown, f: FieldDescriptor, fr: FieldRul
   }
 }
 
+/** 档案值 → 给本人复制用的纯文字。拿不准怎么写（多段长文本、对象）时不给。 */
+function plainText(rule: PathRule, raw: unknown): string | undefined {
+  const dateText = (s: unknown) => {
+    const d = typeof s === 'string' ? parseDate(s) : null;
+    return d ? (d === 'present' ? '至今' : formatDate(d)) : undefined;
+  };
+  const regionText = (r: unknown) => (r && typeof r === 'object' && 'province' in r ? displayRegion(r as Region).replace(/ \/ /g, '') : undefined);
+  switch (rule.valueType) {
+    case 'date':
+    case 'date-or-present':
+      return dateText(raw) ?? String(raw);
+    case 'period': {
+      const v = raw as { start?: string; end?: string };
+      const s = dateText(v.start);
+      return s ? `${s} – ${dateText(v.end) ?? ''}`.trim() : undefined;
+    }
+    case 'region':
+    case 'derived-highest-region':
+      return regionText(raw);
+    case 'regions': {
+      const list = (Array.isArray(raw) ? raw : [raw]).map(regionText).filter(Boolean);
+      return list.length ? list.join('、') : undefined;
+    }
+    case 'enum':
+    case 'derived-highest-level':
+      return displayFor(rule.dict, String(raw));
+    case 'years':
+      return `${Number(raw)}年`;
+    case 'longtext':
+      return Array.isArray(raw) ? (raw.length === 1 ? String(raw[0]) : undefined) : String(raw);
+    case 'has-level':
+      return undefined;
+    default:
+      return typeof raw === 'string' || typeof raw === 'number' ? String(raw) : undefined;
+  }
+}
+
+function copyFor(rule: PathRule, raw: unknown): Pick<PlanItem, 'copyText' | 'copyLabel'> {
+  if (isBlank(raw)) return {};
+  const text = plainText(rule, raw)?.trim();
+  if (!text) return {};
+  return rule.key === 'basic.idNumber' ? { copyText: text, copyLabel: maskIdNumber(text) } : { copyText: text };
+}
+
+/** 表单里出现这类标签，说明这一组填的是另一个人（亲属、联系人）的信息。 */
+const OTHER_PERSON = /与本人(的)?关系|亲属关系|成员关系|称谓/;
+
 function emptyItem(f: FieldDescriptor, order: number): Omit<PlanItem, 'level' | 'reasons'> {
   return { fieldKey: f.key, label: f.label, section: f.section, sensitivity: 'low', order, kind: f.kind };
 }
@@ -460,12 +514,44 @@ export function buildPlan(fields: FieldDescriptor[], ctx: PlanContext): PlanItem
   const usedPaths = new Set<string>();
   // 通用识别时自定义字段只做标签完全相等（按高敏感处理）
   const customRules: PathRule[] = (ctx.profile.custom ?? []).map((c) => customRule(c, 'high'));
+  const formKey = (f: FieldDescriptor) => `${f.sectionKey ?? f.section}|${f.formIndex}`;
+  const otherPersonForms = new Set(fields.filter((f) => OTHER_PERSON.test(norm(f.label))).map(formKey));
+  const recordsOf = (scope: string): Array<Record<string, unknown> & { id: string }> => {
+    if (!recordsCache.has(scope)) {
+      const arr = ((ctx.profile as unknown as Record<string, Record<string, unknown>[] | undefined>)[scope] ?? []) as Array<Record<string, unknown> & { id: string }>;
+      recordsCache.set(scope, ctx.adapter?.orderRecords ? ctx.adapter.orderRecords(scope as RecordCollection, arr) : arr);
+    }
+    return recordsCache.get(scope) as Array<Record<string, unknown> & { id: string }>;
+  };
+  /** 要本人完成的栏目：按字段名找出档案里的值给本人复制（只用把握不低的对应；亲属表单不给本人的值）。 */
+  const copyHint = (f: FieldDescriptor, fr: FieldRule | undefined, scope: PathRule['scope']): Pick<PlanItem, 'copyText' | 'copyLabel'> => {
+    let rule: PathRule | undefined;
+    if (fr?.path?.startsWith('custom.')) {
+      const c = adapterCustomField(fr.path, f, ctx.profile);
+      rule = c ? customRule(c, c.sensitivity ?? 'medium') : undefined;
+    } else if (fr?.path && RULES_BY_KEY[fr.path]) {
+      rule = RULES_BY_KEY[fr.path];
+    } else {
+      const ev = bestMatch(f, scope, scope === 'single' ? customRules : []).evidence;
+      rule = ev && levelFromScore(ev.score) !== 'low' ? ev.rule : undefined;
+    }
+    if (!rule) return {};
+    if (scope === 'single' && otherPersonForms.has(formKey(f)) && !rule.sections?.some((s) => norm(f.section).includes(norm(s)))) return {};
+    const record = ctx.record ?? (scope !== 'single' ? recordsOf(scope)[f.formIndex] : undefined);
+    const raw = rule.key.startsWith('custom.') ? ctx.profile.custom?.find((c) => `custom.${c.id}` === rule!.key)?.value : profileValue(rule, ctx, record);
+    return copyFor(rule, raw);
+  };
 
   fields.forEach((f, i) => {
     if (!f.visible) return;
     const base = emptyItem(f, i);
     const fr = adapterRuleFor(f, ctx.adapter);
     const scope = scopeFor(f, ctx);
+    // 扫描时已经认定需要本人完成的控件（日历、地区面板、上传、声明）
+    if (f.manualNote) {
+      items.push({ ...base, level: 'skip', skipReason: 'manual', reasons: [f.manualNote], ...copyHint(f, fr, scope) });
+      return;
+    }
 
     // 适配器声明的锁定 / 手动字段
     if (fr?.locked || (f.disabled && !fr?.path)) {
@@ -473,7 +559,7 @@ export function buildPlan(fields: FieldDescriptor[], ctx: PlanContext): PlanItem
       return;
     }
     if (fr?.manual) {
-      items.push({ ...base, level: 'skip', skipReason: 'manual', reasons: [fr.manual] });
+      items.push({ ...base, level: 'skip', skipReason: 'manual', reasons: [fr.manual], ...copyHint(f, fr, scope) });
       return;
     }
 
@@ -482,6 +568,8 @@ export function buildPlan(fields: FieldDescriptor[], ctx: PlanContext): PlanItem
     let fieldLevel: Level;
     let score: number | undefined;
     const reasons: string[] = [];
+    /** 单页报名表里的学校、专业：用最高学历那一条 */
+    let fallbackRecord: (Record<string, unknown> & { id: string }) | undefined;
     if (fr?.path?.startsWith('custom.')) {
       const c = adapterCustomField(fr.path, f, ctx.profile);
       if (!c) {
@@ -497,7 +585,16 @@ export function buildPlan(fields: FieldDescriptor[], ctx: PlanContext): PlanItem
       reasons.push(`网页的“${f.label.trim()}”对应档案里的“${fieldName(rule)}”（${ctx.adapter?.name ?? '本网站'}专用对应表）`);
     } else {
       const bm = bestMatch(f, scope, scope === 'single' ? customRules : []);
-      const ev: MatchEvidence | undefined = bm.evidence;
+      let ev: MatchEvidence | undefined = bm.evidence;
+      // 没有分区块的报名表（个人信息和学校、专业混在一张表里）：单项信息里对不上时，按最高学历那一条对应教育信息
+      if (scope === 'single' && !ctx.record && (!ev || levelFromScore(ev.score) === 'low')) {
+        const edu = bestMatch(f, 'education').evidence;
+        const top = edu && edu.labelEvidence !== 'none' && levelFromScore(edu.score) !== 'low' ? highestEducation(ctx.profile) : undefined;
+        if (edu && top) {
+          ev = edu;
+          fallbackRecord = top as unknown as Record<string, unknown> & { id: string };
+        }
+      }
       if (!ev) {
         items.push({ ...base, level: 'low', skipReason: 'unrecognized', reasons: ['档案里找不到和这一栏对应的内容'] });
         return;
@@ -506,6 +603,17 @@ export function buildPlan(fields: FieldDescriptor[], ctx: PlanContext): PlanItem
       score = ev.score;
       fieldLevel = levelFromScore(ev.score);
       reasons.push(`网页的“${f.label.trim()}”应该是档案里的“${fieldName(rule)}”：`, ...ev.reasons);
+      if (fallbackRecord) {
+        fieldLevel = 'medium';
+        reasons.push(`这一栏不在“教育经历”区块里，按你的最高学历那一条（${String(fallbackRecord.school ?? '')}）填，请核对`);
+      }
+      // 亲属防护：这一组表单里有“与本人关系”这类栏目、所在区块又不是本人信息的区块时，
+      // 姓名、电话这些栏目填的是别人的资料，不能按申请人本人的填
+      const ownSection = rule.sections?.some((s) => norm(f.section).includes(norm(s)));
+      if (scope === 'single' && !ownSection && otherPersonForms.has(formKey(f)) && fieldLevel !== 'low') {
+        fieldLevel = 'low';
+        reasons.push('这一组表单里有“与本人关系”一类的栏目，像是在填亲属或联系人的信息，所以不按你本人的资料填');
+      }
     }
     const dependency = fr?.dependency ?? rule.dependency;
     const kind = fr?.kind ?? f.kind;
@@ -521,14 +629,8 @@ export function buildPlan(fields: FieldDescriptor[], ctx: PlanContext): PlanItem
     }
 
     // 绑定记录
-    let record = ctx.record;
-    if (!record && scope !== 'single') {
-      if (!recordsCache.has(scope)) {
-        const arr = ((ctx.profile as unknown as Record<string, Record<string, unknown>[] | undefined>)[scope] ?? []) as Array<Record<string, unknown> & { id: string }>;
-        recordsCache.set(scope, ctx.adapter?.orderRecords ? ctx.adapter.orderRecords(scope as RecordCollection, arr) : arr);
-      }
-      record = recordsCache.get(scope)![f.formIndex] as (Record<string, unknown> & { id: string }) | undefined;
-    }
+    let record = ctx.record ?? fallbackRecord;
+    if (!record && scope !== 'single') record = recordsOf(scope)[f.formIndex];
 
     // 自定义字段
     let raw: unknown;
@@ -537,7 +639,7 @@ export function buildPlan(fields: FieldDescriptor[], ctx: PlanContext): PlanItem
     } else {
       raw = profileValue(rule, ctx, record);
     }
-    const path = record && scope !== 'single' ? `${scope}[${record.id}].${rule.key.slice(scope.length + 1)}` : rule.key;
+    const path = record && rule.scope !== 'single' ? `${rule.scope}[${record.id}].${rule.key.slice(rule.scope.length + 1)}` : rule.key;
     const dupKey = `${f.sectionKey ?? f.section}|${f.formIndex}|${path}`;
     if (usedPaths.has(dupKey)) {
       items.push({ ...base, path, recordId: record?.id, level: 'skip', skipReason: 'duplicate', sensitivity: rule.sensitivity, reasons: ['和上一栏是同一项内容，只填一次'] });
@@ -549,11 +651,17 @@ export function buildPlan(fields: FieldDescriptor[], ctx: PlanContext): PlanItem
       items.push({ ...base, path, recordId: record?.id, level: 'skip', skipReason: 'no-profile-value', sensitivity: rule.sensitivity, reasons: [...reasons, scope !== 'single' && !record ? '档案里没有对应的这一条经历' : '档案里没填这一项，可以去档案管理补上'] });
       return;
     }
+    const copy = copyFor(rule, raw);
     if (!f.isEmpty && !ctx.allowOverwrite && rule.valueType !== 'manual') {
-      items.push({ ...base, path, recordId: record?.id, level: 'skip', skipReason: 'has-value', sensitivity: rule.sensitivity, reasons: [...reasons, '网页上这一栏已经有内容，不覆盖'] });
+      items.push({ ...base, path, recordId: record?.id, level: 'skip', skipReason: 'has-value', sensitivity: rule.sensitivity, reasons: [...reasons, '网页上这一栏已经有内容，不覆盖'], ...copy });
       return;
     }
 
+    // 只读的文字框通常是点开后要自己选的控件（地区、日历…），直接写入会失败
+    if (fd.kind === 'text' && f.readonly && rule.valueType !== 'manual') {
+      items.push({ ...base, path, recordId: record?.id, level: 'skip', skipReason: 'not-supported', sensitivity: rule.sensitivity, reasons: [...reasons, '这一栏不能直接输入，要点开后自己选'], ...copy });
+      return;
+    }
     const vo = valueFor(rule, raw, fd, fr, ctx, record);
     let level = vo.level === 'skip' ? 'skip' : minLevel(fieldLevel, vo.level);
     let value = vo.value;
@@ -565,7 +673,7 @@ export function buildPlan(fields: FieldDescriptor[], ctx: PlanContext): PlanItem
     }
     if (rule.sensitivity === 'high' && level === 'medium') {
       level = 'skip';
-      items.push({ ...base, path, level, skipReason: 'sensitive-ambiguous', sensitivity: 'high', reasons: [...reasons, ...vo.reasons, '高敏感字段只在完全确定时填写'] });
+      items.push({ ...base, path, level, skipReason: 'sensitive-ambiguous', sensitivity: 'high', reasons: [...reasons, ...vo.reasons, '高敏感字段只在完全确定时填写'], ...copy });
       return;
     }
     items.push({
@@ -585,6 +693,7 @@ export function buildPlan(fields: FieldDescriptor[], ctx: PlanContext): PlanItem
       dependency,
       score,
       reasons: [...reasons, ...vo.reasons],
+      ...copy,
     });
   });
 
@@ -596,6 +705,37 @@ export function summarize(items: PlanItem[]): Record<Level, number> {
   const s: Record<Level, number> = { high: 0, medium: 0, low: 0, skip: 0 };
   for (const it of items) s[it.level]++;
   return s;
+}
+
+/** 不需要本人做什么的跳过项：网站锁定、网页上已有内容、同一项的第二个输入框。 */
+const QUIET_SKIPS: ReadonlySet<SkipReason> = new Set<SkipReason>(['locked', 'has-value', 'duplicate']);
+
+export interface ReviewGroups {
+  /** “中”：填写前请核对 */
+  review: PlanItem[];
+  /** “高”：确定，默认勾选 */
+  sure: PlanItem[];
+  /** 工具不填、需要本人在网页上处理的 */
+  todo: PlanItem[];
+  /** 不用处理的 */
+  quiet: PlanItem[];
+}
+
+/** 跳过、但不需要本人做什么（网站锁定、网页已有内容、重复）。 */
+export function isQuietSkip(it: PlanItem): boolean {
+  return it.level === 'skip' && !!it.skipReason && QUIET_SKIPS.has(it.skipReason);
+}
+
+/** 预览分组：把注意力放在要核对和要自己填的栏目上。每组内保持原来的顺序。 */
+export function groupForReview(items: PlanItem[]): ReviewGroups {
+  const g: ReviewGroups = { review: [], sure: [], todo: [], quiet: [] };
+  for (const it of items) {
+    if (it.level === 'high') g.sure.push(it);
+    else if (it.level === 'medium') g.review.push(it);
+    else if (isQuietSkip(it)) g.quiet.push(it);
+    else g.todo.push(it);
+  }
+  return g;
 }
 
 export { formatDate };

@@ -3,7 +3,7 @@
 import { scrubText } from '../core/profile/mask';
 import { isVisible, text } from './dom';
 import { probe } from './probe';
-import { scan } from './scan';
+import { scan, type Registered } from './scan';
 import type { SiteDom } from './site';
 
 function structureOf(el: Element, depth = 0): unknown {
@@ -27,13 +27,14 @@ function cellTitlePattern(): string | undefined {
 }
 
 export async function diagnose(site: SiteDom, adapterId: string, version: string): Promise<unknown> {
-  const fields = scan(site);
+  const controls = new Map<string, Registered>();
+  const fields = scan(site, {}, controls);
   // 只探测非远程的下拉和日期控件
   const keys = fields
     .filter((f) => (f.kind === 'select' || f.kind === 'date' || f.kind === 'date-range') && !f.disabled)
     .filter((f) => !/school|major/.test(f.id ?? ''))
     .map((f) => f.key);
-  const probes = await probe(keys);
+  const probes = await probe(keys, controls);
   const pmap = new Map(probes.map((p) => [p.key, p]));
   const sections = site.findSections().map((s) => {
     const info = site.info(s);
@@ -43,9 +44,9 @@ export async function diagnose(site: SiteDom, adapterId: string, version: string
           .filter((c) => !c.querySelector('form') && isVisible(c))
           .map((c) => structureOf(c))
       : [];
-    const titleButtons = Array.from((s.el.querySelector('.section-title') ?? s.el).querySelectorAll('button, a, span'))
+    const titleButtons = Array.from(s.el.querySelector('.section-title, .form-content--title-box')?.querySelectorAll('button, a, span') ?? [])
       .map((b) => text(b))
-      .filter((t) => t.length > 0 && t.length <= 6);
+      .filter((t) => /^(添加|新增|编辑|修改)$/.test(t));
     return { title: s.title, key: s.key, mode: info.mode, openForms: info.openForms, recordCount: info.recordCount, titleButtons: [...new Set(titleButtons)], recordStructure: recordBlocks };
   });
   const report = {
