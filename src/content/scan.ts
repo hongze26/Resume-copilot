@@ -102,7 +102,7 @@ function controlRoots(container: Element, skip?: string, exclude?: Element[]): A
       push(el, 'native-select');
     } else if (isTag(el, 'INPUT')) {
       const t = (el.type || 'text').toLowerCase();
-      if (['hidden', 'submit', 'button', 'reset', 'image'].includes(t)) continue;
+      if (['hidden', 'password', 'submit', 'button', 'reset', 'image'].includes(t)) continue;
       if (t === 'file') {
         push(el, 'upload');
       } else if (t === 'date' || t === 'month' || t === 'datetime-local') {
@@ -110,8 +110,7 @@ function controlRoots(container: Element, skip?: string, exclude?: Element[]): A
         push(el, 'date');
       } else if (t === 'radio') {
         // 原生 radio 按 name 归组，用第一个代表整组
-        const name = el.name;
-        const first = name ? container.querySelector(`input[type=radio][name="${CSS.escape(name)}"]`) : el;
+        const first = radioGroup(el).find((i) => container.contains(i) && !i.matches(':disabled') && isVisible(i));
         if (first) push(first, 'radio');
       } else if (t === 'checkbox') {
         push(el, 'checkbox');
@@ -163,6 +162,10 @@ export function labelOf(el: Element, input: Element | null): string {
     item = item.parentElement?.closest('.ant-form-item') ?? null;
   }
   const doc = el.ownerDocument;
+  if (isTag(el, 'INPUT') && el.type === 'radio') {
+    const legend = el.closest('fieldset')?.querySelector(':scope > legend');
+    if (legend && isRadioGroupLegend(legend) && text(legend)) return text(legend);
+  }
   const id = input?.id || (el as HTMLElement).id;
   if (id) {
     const l = doc.querySelector(`label[for="${CSS.escape(id)}"]`);
@@ -178,15 +181,12 @@ export function labelOf(el: Element, input: Element | null): string {
     if (t) return t;
   }
   const al = (input ?? el).getAttribute('aria-label');
-  if (al) return al;
+  if (al && !/^(?:checkbox|radio)[ -]group$/i.test(al)) return al;
   // 其他组件库的表单项：Element（.el-form-item__label）、iView、Arco、Bootstrap（.form-group > label）及自定义“xx-form-item”
   const fromItem = formItemLabel(el);
   if (fromItem) return fromItem;
   // 原生单选组：标签是组的说明文字（fieldset legend 或组前面的文字），不是某个选项
   if (isTag(el, 'INPUT') && el.type === 'radio') {
-    const fs = el.closest('fieldset');
-    const legend = fs?.querySelector('legend');
-    if (legend && text(legend)) return text(legend);
     const optionLabel = el.closest('label');
     const container = (optionLabel ?? el).parentElement;
     if (container) {
@@ -263,15 +263,13 @@ export function isEmptyControl(el: Element, kind: ControlKind): boolean {
     case 'radio-button':
       return !el.querySelector('.ant-radio-button-wrapper-checked, .ant-radio-wrapper-checked, input:checked, .is-checked, .is-active, .ivu-radio-wrapper-checked, .arco-radio-checked, [aria-checked="true"]');
     case 'radio': {
-      const name = (el as HTMLInputElement).name;
-      const group = name ? el.ownerDocument.querySelectorAll<HTMLInputElement>(`input[type=radio][name="${CSS.escape(name)}"]`) : [el as HTMLInputElement];
-      return !Array.from(group).some((i) => i.checked);
+      return !radioGroup(el as HTMLInputElement).some((i) => i.checked);
     }
     case 'checkbox':
       return isTag(el, 'INPUT') ? !el.checked : !el.querySelector('input:checked');
     case 'native-select': {
       const s = el as HTMLSelectElement;
-      return s.value === '' || s.selectedIndex < 0;
+      return nativeSelectText(s) === '';
     }
     case 'upload':
       return true;
@@ -282,10 +280,19 @@ export function isEmptyControl(el: Element, kind: ControlKind): boolean {
   }
 }
 
+function placeholderOption(o: HTMLOptionElement): boolean {
+  return o.value === '' || /^(?:[-—\s]*请选择(?:一项|一个选项)?[-—… .\s]*|[-—\s]*(?:please select|select an option|choose an option)[-—… .\s]*)$/i.test(text(o));
+}
+
+export function nativeSelectText(s: HTMLSelectElement): string {
+  const option = s.options[s.selectedIndex];
+  return option && !placeholderOption(option) ? text(option) : '';
+}
+
 function visibleOptions(el: Element, kind: ControlKind): { options?: string[]; partial?: boolean } {
   if (kind === 'native-select') {
     const opts = Array.from((el as HTMLSelectElement).options)
-      .filter((o) => o.value !== '' || text(o) !== '')
+      .filter((o) => !o.matches(':disabled') && !placeholderOption(o))
       .map((o) => text(o))
       .filter((t) => t && !/^请选择/.test(t));
     return { options: opts, partial: false };
@@ -298,11 +305,24 @@ function visibleOptions(el: Element, kind: ControlKind): { options?: string[]; p
     return { options: [...new Set(opts)], partial: false };
   }
   if (kind === 'radio') {
-    const name = (el as HTMLInputElement).name;
-    const group = name ? Array.from(el.ownerDocument.querySelectorAll<HTMLInputElement>(`input[type=radio][name="${CSS.escape(name)}"]`)) : [el as HTMLInputElement];
-    return { options: group.map((i) => radioLabel(i)).filter(Boolean), partial: false };
+    return { options: radioGroup(el as HTMLInputElement).filter((i) => !i.matches(':disabled')).map(radioLabel).filter(Boolean), partial: false };
   }
   return {};
+}
+
+/** 只有一组单选项时，legend 是字段名；包含多个字段时它是区块名。 */
+export function isRadioGroupLegend(legend: Element): boolean {
+  const controls = legend.parentElement?.querySelectorAll<HTMLInputElement>('input:not([type=hidden]), select, textarea');
+  if (!controls?.length) return false;
+  const first = controls[0];
+  return first.type === 'radio' && Array.from(controls).every((c) =>
+    c.type === 'radio' && c.form === first.form && (c === first || (!!first.name && c.name === first.name)));
+}
+
+export function radioGroup(input: HTMLInputElement): HTMLInputElement[] {
+  if (!input.name) return [input];
+  const selector = `input[type=radio][name="${CSS.escape(input.name)}"]`;
+  return Array.from(input.ownerDocument.querySelectorAll<HTMLInputElement>(selector)).filter((i) => i.form === input.form);
 }
 
 export function radioLabel(i: HTMLInputElement): string {
@@ -428,19 +448,20 @@ function describeContainer(site: SiteDom, sections: SectionHandle[], c: Containe
   return out;
 }
 
-/** 扫描。sectionFilter 只扫描指定区块。 */
-export function scan(site: SiteDom, opts: { sectionKey?: string } = {}): FieldDescriptor[] {
-  registry.clear();
+let nextFieldKey = 0;
+
+/** 只登记本次扫描的字段。旧预览不能引用后来扫描到的控件。 */
+export function scan(site: SiteDom, opts: { sectionKey?: string } = {}, controls = registry): FieldDescriptor[] {
+  controls.clear();
   const fields: FieldDescriptor[] = [];
   const sections = site.findSections();
   // 国聘：各区块展开的表单；通用：打开的弹窗，或本页 + 同源内嵌框架（跨域框架浏览器不允许读取，只计数）
   const containers = site.containers(sections, opts.sectionKey);
 
-  let n = 0;
   for (const c of containers) {
-    for (const { d, el, kind } of describeContainer(site, sections, c, () => n++)) {
+    for (const { d, el, kind } of describeContainer(site, sections, c, () => nextFieldKey++)) {
       fields.push(d);
-      registry.set(d.key, { el, kind, sectionKey: d.sectionKey, formIndex: c.formIndex, id: d.id, label: d.label });
+      controls.set(d.key, { el, kind, sectionKey: d.sectionKey, formIndex: c.formIndex, id: d.id, label: d.label });
     }
   }
   return fields;

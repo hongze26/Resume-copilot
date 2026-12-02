@@ -3,7 +3,7 @@
 import { norm } from '../../core/normalize/text';
 import type { FillValue, SkipReason } from '../../core/plan/types';
 import { blurEl, focusEl, isEditable, isTag, safeClick, setNativeValue, settle, text } from '../dom';
-import { radioLabel } from '../scan';
+import { nativeSelectText, radioGroup, radioLabel } from '../scan';
 
 export interface DriverResult {
   ok: boolean;
@@ -60,6 +60,9 @@ export async function fillText(el: Element, value: string): Promise<DriverResult
   if (!input) return fail('not-supported', '找不到输入框');
   if (input.disabled) return fail('locked');
   if (input.readOnly) return fail('not-supported', '输入框为只读');
+  if (input.maxLength >= 0 && value.length > input.maxLength) {
+    return fail('verify-failed', `超过网站的 ${input.maxLength} 字限制，请缩短 ${value.length - input.maxLength} 字后再填`);
+  }
   focusEl(input);
   setNativeValue(input, value);
   input.dispatchEvent(new Event('change', { bubbles: true }));
@@ -68,7 +71,6 @@ export async function fillText(el: Element, value: string): Promise<DriverResult
   const after = input.value;
   // maxlength 截断或格式化（如数字框）
   if (norm(after) !== norm(value)) {
-    if (input.maxLength > 0 && value.length > input.maxLength) return fail('verify-failed', `内容超过网站限制的 ${input.maxLength} 字`);
     return fail('verify-failed', '失焦后内容被网站改写或回滚');
   }
   return OK;
@@ -93,11 +95,17 @@ export async function fillNativeDate(el: HTMLInputElement, value: FillValue): Pr
   const ymd = ym && d.d ? `${ym}-${pad2(d.d)}` : undefined;
   const s = el.type === 'month' ? ym : el.type === 'date' ? ymd : ymd && `${ymd}T00:00`;
   if (!s) return fail('no-profile-value', el.type === 'month' ? '档案里这个日期没写月份' : '档案里这个日期没写到哪一天');
+  const proposed = el.cloneNode(false) as HTMLInputElement;
+  proposed.value = s;
+  if (!proposed.value || !proposed.validity.valid) {
+    return fail('verify-failed', proposed.validationMessage || '日期不符合网站要求');
+  }
   focusEl(el);
   setNativeValue(el, s);
   el.dispatchEvent(new Event('change', { bubbles: true }));
   blurEl(el);
   await settle();
+  if (!el.validity.valid) return fail('verify-failed', el.validationMessage);
   return el.value === s ? OK : fail('verify-failed', '日期框没有接受这个日期（可能超出了网站允许的范围）');
 }
 
@@ -105,7 +113,7 @@ export async function fillNativeDate(el: HTMLInputElement, value: FillValue): Pr
 
 export async function fillNativeSelect(el: HTMLSelectElement, target: string, accept?: string[]): Promise<DriverResult> {
   const acc = [target, ...(accept ?? [])].map(norm);
-  const opts = Array.from(el.options).filter((o) => acc.includes(norm(text(o))) || acc.includes(norm(o.value)));
+  const opts = Array.from(el.options).filter((o) => !o.matches(':disabled') && (acc.includes(norm(text(o))) || acc.includes(norm(o.value))));
   if (opts.length === 0) return fail('no-option');
   if (new Set(opts.map((o) => o.value)).size > 1) return fail('no-option', '多个选项都相等', opts.map((o) => text(o)));
   focusEl(el);
@@ -121,8 +129,7 @@ export async function fillNativeSelect(el: HTMLSelectElement, target: string, ac
 
 export async function fillNativeRadio(el: HTMLInputElement, target: string, accept?: string[]): Promise<DriverResult> {
   const acc = [target, ...(accept ?? [])].map(norm);
-  const doc = el.ownerDocument;
-  const group = el.name ? Array.from(doc.querySelectorAll<HTMLInputElement>(`input[type=radio][name="${CSS.escape(el.name)}"]`)) : [el];
+  const group = radioGroup(el).filter((i) => !i.matches(':disabled'));
   const hits = group.filter((i) => acc.includes(norm(radioLabel(i))));
   if (hits.length !== 1) return fail('no-option', hits.length > 1 ? '多个选项都相等' : undefined, group.map(radioLabel));
   safeClick(hits[0]);
@@ -142,16 +149,14 @@ export async function fillCheckbox(el: Element, checked: boolean): Promise<Drive
 export function snapshotNative(el: Element, kind: string): string | undefined {
   switch (kind) {
     case 'radio': {
-      const name = (el as HTMLInputElement).name;
-      const group = name ? Array.from(el.ownerDocument.querySelectorAll<HTMLInputElement>(`input[type=radio][name="${CSS.escape(name)}"]`)) : [el as HTMLInputElement];
-      const c = group.find((i) => i.checked);
+      const c = radioGroup(el as HTMLInputElement).find((i) => i.checked);
       return c ? radioLabel(c) : '';
     }
     case 'checkbox':
       return String((isTag(el, 'INPUT') ? el : el.querySelector('input'))?.checked ?? false);
     case 'native-select': {
       const s = el as HTMLSelectElement;
-      return s.selectedIndex >= 0 && s.value !== '' ? text(s.options[s.selectedIndex]) : '';
+      return nativeSelectText(s);
     }
     case 'text':
     case 'textarea':

@@ -11,7 +11,7 @@ export default defineConfig({
   use: { trace: 'retain-on-failure' },
   webServer: {
     command: 'node scripts/serve-fixtures.mjs',
-    url: 'http://127.0.0.1:4173/gp-like/',
+    url: `http://127.0.0.1:${process.env.FIXTURE_PORT ?? 4173}/gp-like/`,
     reuseExistingServer: true,
     timeout: 30_000,
   },

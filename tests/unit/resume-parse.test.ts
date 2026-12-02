@@ -103,7 +103,7 @@ describe('简历解析：两栏版（无“姓名：”、日期单独成行、�
     const edu = recs(r, 'education');
     expect(edu).toHaveLength(2);
     expect(edu[0]).toMatchObject({ school: '示例师范大学', major: '数学与应用数学', level: 'bachelor', start: '2018-09', end: '2022-06' });
-    expect(edu[1]).toMatchObject({ school: '示例大学', college: '经济学院', major: '金融学', level: 'master', gpa: '3.8/4.0' });
+    expect(edu[1]).toMatchObject({ school: '示例大学经济学院', major: '金融学', level: 'master', gpa: '3.8/4.0' });
   });
 
   it('日期在标题上一行时与下一行合并；未写“实习”的工作经历标注推断', () => {
@@ -233,4 +233,13 @@ describe('PDF 两栏重排', () => {
     ]).flat();
     expect(findGutter(single, 596)).toBeUndefined();
   });
+});
+
+it('保留完整校名和校区，连写的校名交由本人核对', () => {
+  for (const school of ['香港中文大学（深圳）', '北京工业大学耿丹学院']) {
+    const result = parseResumeText(`教育经历\n2019.09-2023.06  ${school}  会计学  本科`);
+    const record = result.records.find((r) => r.collection === 'education')?.record;
+    expect(record?.school).toBe(school);
+    expect(record?.admissionType).toBeUndefined();
+  }
 });

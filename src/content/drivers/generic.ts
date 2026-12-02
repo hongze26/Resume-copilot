@@ -4,7 +4,7 @@
 // 文字完全相等且唯一才点，点完读回控件显示的文字核对。拿不准就不选，并把输入的搜索文字清掉、把弹层关上。
 // 平台提示（content/platform）给了弹层和选项的选择器时优先用它们。
 import type { DateParts } from '../../core/normalize/date';
-import { closest, ranked } from '../../core/normalize/similar';
+import { ranked } from '../../core/normalize/similar';
 import { norm } from '../../core/normalize/text';
 import type { FillValue, ProbeResult } from '../../core/plan/types';
 import { blurEl, fireKey, fireMouse, focusEl, isVisible, safeClick, setNativeValue, settle, sleep, text } from '../dom';
@@ -192,7 +192,7 @@ async function choose(root: Element, meta: SelMeta, option: Element, watch: Popu
 interface SelectOpts {
   /** 可输入时用来搜索的文字 */
   search?: string;
-  /** 带候选的搜索框：没有完全相等的候选时选最接近的，并提示核对 */
+  /** 带候选的搜索框：等待网站返回候选，按确认过的名称选择 */
   remote?: boolean;
   /** 选项文字以目标结尾也算（专业分类路径） */
   suffix?: boolean;
@@ -206,24 +206,17 @@ async function fillSelect(root: Element, meta: SelMeta, want: string[], o: Selec
   if (!acc.length) return fail('no-profile-value');
   const current = norm(shownText(root, meta.popup));
   if (current && acc.includes(current)) return { ok: true, detail: '页面已是这个值' };
-  const hits = (opts: Element[]) => {
-    const list = opts.filter((e) => {
-      const t = norm(text(e));
-      return acc.includes(t) || (o.suffix === true && acc.some((a) => t.endsWith('/' + a)));
-    });
-    // 同一文字出现多次（外层和内层都被当成选项）只算一个
-    const byText = new Map(list.map((e) => [norm(text(e)), e]));
-    return [...byText.values()];
-  };
+  const hits = (opts: Element[]) => opts.filter((e) => {
+    const t = norm(text(e));
+    return acc.includes(t) || (o.suffix === true && acc.some((a) => t.endsWith('/' + a)));
+  });
   const typable = trg.tagName === 'INPUT' && !trg.readOnly;
   const { watch, popup } = await openPopup(root, meta);
-  let typed = false;
   try {
     if (!popup && !typable) return fail('timeout', '点了这一栏，但没有弹出选项');
     let opts = popup ? await settledOptions(watch, meta, 600, false) : [];
     let hit = hits(opts);
     if (hit.length === 0 && typable && o.search) {
-      typed = true;
       focusEl(trg);
       setNativeValue(trg, o.search);
       opts = await settledOptions(watch, meta, o.remote ? REMOTE_TIMEOUT : SEARCH_TIMEOUT, true);
@@ -234,24 +227,7 @@ async function fillSelect(root: Element, meta: SelMeta, want: string[], o: Selec
     if (hit.length > 1) {
       clearTyped(trg);
       await closePopup(root, watch);
-      return fail('no-option', '有好几个选项都和档案里的值一样', hit.map(text));
-    }
-    if (o.remote && texts.length > 0) {
-      const near = closest(want, texts);
-      const el = near && opts.find((e) => text(e) === near.option);
-      if (near && el) {
-        const r = await choose(root, meta, el, watch);
-        return r.ok ? { ok: true, warn: true, detail: `候选里没有和“${want[0]}”一字不差的，选了最接近的“${near.option}”，请核对` } : r;
-      }
-    }
-    if (o.remote && typed && texts.length === 0) {
-      // 一个候选都没有：有的网站允许直接输入。失焦后内容还在才算填上
-      await closePopup(root, watch);
-      await settle(300);
-      const kept = norm(shownText(root, meta.popup));
-      if (kept && kept.includes(norm(o.search!))) return { ok: true, detail: '网站没有给出候选，按输入的文字填写' };
-      clearTyped(trg);
-      return fail('no-option', '网站要求从候选里选，但没有搜到候选，请自己选');
+      return fail('no-option', '有多个同名候选，请在网页上核对后选择');
     }
     clearTyped(trg);
     await closePopup(root, watch);

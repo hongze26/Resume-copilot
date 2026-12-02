@@ -86,7 +86,7 @@ test.describe('智联校园', () => {
     expect(externalRequests(requests)).toEqual([]);
   });
 
-  test('教育经历：点“添加”展开，按学历从高到低；学历选后出现的研究方向一并填写；排名换算为档位需确认', async ({ context, extensionId }) => {
+  test('教育经历：点“添加”展开，按学历从高到低；学历选后出现的研究方向确认后填写；排名换算为档位需确认', async ({ context, extensionId }) => {
     await setProfile(context, extensionId, profile());
     const { page, panel } = await openWithPanel(context, extensionId, `${ZL}#education`);
     await scan(panel);
@@ -99,7 +99,9 @@ test.describe('智联校园', () => {
     expect(await levelOf(panel, 'education', '是否有海外学习经历')).toBe('高'); // 统招 → 无
 
     await exec(page, panel, 'education');
-    await expect(edu).toContainText('研究方向');
+    expect((await fixtureState(page)).values.education.education_degree_direction).not.toBe('管理会计与数字化');
+    await edu.getByRole('button', { name: '填写勾选的新增字段' }).click();
+    await expect(edu.locator('.additional-fields')).toHaveCount(0);
     const v = (await fixtureState(page)).values.education as Record<string, unknown>;
     expect(v).toMatchObject({
       school_name: '示例商学院大学',
@@ -174,6 +176,8 @@ test.describe('智联校园', () => {
     await edu.getByRole('button', { name: /添加并准备第 1 条/ }).click();
     await expect(edu.locator('.form-plan')).toBeVisible({ timeout: 60_000 });
     await exec(page, panel, 'education');
+    await edu.getByRole('button', { name: '填写勾选的新增字段' }).click();
+    await expect(edu.locator('.additional-fields')).toHaveCount(0);
     let v = (await fixtureState(page)).values.education as Record<string, unknown>;
     expect(v).toMatchObject({
       school_name: '曼彻斯特大学',
@@ -206,6 +210,11 @@ test.describe('智联校园', () => {
     await lang.getByRole('button', { name: /添加并准备第 1 条/ }).click();
     await expect(lang.locator('.form-plan')).toBeVisible({ timeout: 60_000 });
     await exec(page, panel, 'languages');
+    const extras = section(panel, 'languages').getByRole('button', { name: '填写勾选的新增字段' });
+    if (await extras.count()) {
+      await extras.click();
+      await expect(extras).toHaveCount(0);
+    }
     await expect(lang).toContainText('证书');
     v = (await fixtureState(page)).values.languages as Record<string, unknown>;
     expect(v).toMatchObject({ language: '英语', certificate: '全国大学英语六级考试(CET6)', language_skill_listen_say: '熟练', language_skill_read_write: '精通' });
@@ -238,4 +247,24 @@ test.describe('智联校园', () => {
     expect(st.saveClicks).toBe(0);
     expect(st.submitEvents).toBe(0);
   });
+});
+
+test('诊断只导出操作名，保持当前预览可用', async ({ context, extensionId }) => {
+  await setProfile(context, extensionId, profile());
+  const { page, panel, tabId } = await openWithPanel(context, extensionId, ZL + '#basic');
+  await scan(panel);
+  const basic = section(panel, 'basic');
+  await basic.getByRole('button', { name: '展开编辑表单并扫描' }).click();
+  await expect(basic.locator('.form-plan')).toBeVisible();
+  await page.locator('.apply-module').first().evaluate((module) => {
+    const value = document.createElement('span');
+    value.textContent = '虚构姓名';
+    module.append(value);
+  });
+  const report = await panel.evaluate(async (id) => chrome.tabs.sendMessage(id, { type: 'rc/diagnose', version: 1, adapterId: 'zhilian' }), tabId);
+  expect(report.ok).toBe(true);
+  expect(JSON.stringify(report.report)).not.toContain('虚构姓名');
+  await exec(page, panel, 'basic');
+  expect((await fixtureState(page)).values.basic).toBeTruthy();
+  await expect(basic.locator('.result-ok').first()).toBeVisible();
 });

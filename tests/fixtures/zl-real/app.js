@@ -39,8 +39,8 @@ const req = (r) => (r ? ' required' : '');
 const item = (prop, label, r, body, cls = '') => `<el-form-item label="${label}" prop="${prop}"${req(r)}${cls ? ` class="${cls}"` : ''}>${body}</el-form-item>`;
 const input = (m, prop, label, ph, r, max = 40) =>
   item(prop, label, r, `<div class="apply-form-input"><el-input v-model="${m}.${prop}" class="apply-form-input__node" maxlength="${max}" placeholder="${ph}"></el-input></div>`);
-const number = (m, prop, label, ph, r) =>
-  item(prop, label, r, `<div class="apply-form-input-number"><el-input v-model="${m}.${prop}" class="apply-form-input__node" maxlength="3" placeholder="${ph}"></el-input></div>`);
+const number = (m, prop, label, ph, r, maxLength = 3) =>
+  item(prop, label, r, `<div class="apply-form-input-number"><el-input v-model="${m}.${prop}" class="apply-form-input__node" maxlength="${maxLength}" placeholder="${ph}"></el-input></div>`);
 const select = (m, prop, label, opts, ph, r, extra = '') =>
   item(prop, label, r, `<div class="apply-form-select"><el-select v-model="${m}.${prop}" class="apply-form-select__node" :popper-append-to-body="false" placeholder="${ph}"${extra}><el-option v-for="o in ${opts}" :key="o" :label="o" :value="o"></el-option></el-select></div>`);
 const date = (m, prop, label, ph, r, type = 'date') =>
@@ -240,7 +240,7 @@ const WORK = (m) => [
   // 离职时间：日期面板左侧有“至今”快捷项（网站代码 ApplyFormDateNow）；选“至今”后叠加的输入框显示“至今”
   item('job_date_end', '离职时间', true, `<div class="apply-form-date-now"><div class="apply-form-date-now__inner"><div class="apply-form-date-now__mask"></div><el-input readonly class="apply-form-input__node apply-form-date-now__ipt" :value="${m}.job_date_endTHISDAY === 0 ? '至今' : ''" v-show="${m}.job_date_endTHISDAY === 0"></el-input></div><el-date-picker v-model="${m}.job_date_end" type="date" :editable="false" value-format="yyyy-MM-dd" :picker-options="presentOptions(${m}, 'job_date_end')" popper-class="job_date_end-picker-popper" class="apply-form-date__node apply-form-date-now__node" placeholder="请选择您实习单位的离职时间"></el-date-picker></div>`),
   select(m, 'job_type', '工作类型', 'O.jobType', '请选择您在职期间的工作类型', true),
-  number(m, 'salary', '职位月薪(税前)', '请填写您在职期间的职位月薪', false),
+  number(m, 'salary', '职位月薪(税前)', '请填写您在职期间的职位月薪', false, 20),
   input(m, 'job_title', '职务', '请填写您实习期间担任的职务', true),
   textarea(m, 'work_description', '工作描述', '请描述一下您在职期间的工作内容'),
   select(m, 'is_references', '是否有证明人', 'O.yesNo', '请选择您是否有工作证明人', false),

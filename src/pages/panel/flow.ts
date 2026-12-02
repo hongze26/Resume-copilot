@@ -9,6 +9,7 @@ import { anchorOf, setPendingFocus } from './scroll';
 import { send, ensureContent } from './bridge';
 import { sectionCollection, boundRecord, orderedRecords } from './records';
 import type { PickRequest } from '../../core/ai-pick';
+import { restoreOptions, schoolOption } from './option-memory';
 import { render } from './render';
 
 // ---------------- 扫描与计划 ----------------
@@ -31,7 +32,7 @@ export function planFor(sectionKey: string, formIndex: number, fields: FieldDesc
   // “高”默认勾选；“中”大致相同也先填上（选第一个候选、日期按 1 日补齐），本人之后在网页上核对。
   // 自我评价等长文本有多段可选时不替本人挑。
   for (const it of items) {
-    const pick = it.value ?? (it.level === 'medium' && it.candidates?.length && (!it.longtext || it.candidates.length === 1) ? it.candidates[0].value : undefined);
+    const pick = it.value ?? (it.level === 'medium' && it.needsDetail !== 'option' && it.candidates?.length && (!it.longtext || it.candidates.length === 1) ? it.candidates[0].value : undefined);
     choices.set(it.fieldKey, { checked: (it.level === 'high' || it.level === 'medium') && !!pick, value: pick });
   }
   if (record && !inline) state.activeRecord.set(sectionKey, record.id);
@@ -78,6 +79,7 @@ export async function refreshSaved(): Promise<void> {
 }
 
 export async function doScan(sectionKey?: string): Promise<void> {
+  if ([...state.plans.values()].some((p) => p.state === 'running')) return;
   state.busy = true;
   state.error = '';
   state.pageNote = '';
@@ -115,6 +117,7 @@ export async function doScan(sectionKey?: string): Promise<void> {
       all.push(...fp.items);
     }
     state.fields = r.fields.map((f) => probed.get(f.key) ?? f);
+    await restoreOptions(state.url, [...state.plans.values()]);
     await highlight(all);
     state.scanned = true;
   } catch (e) {
@@ -156,6 +159,7 @@ export async function runExec(fp: FormPlan, items: ExecItem[]): Promise<ExecResu
   const runId = newRunId();
   fp.runIds.push(runId);
   const r = await send<Extract<Response, { type: 'rc/exec' }>>({ type: 'rc/exec', version: MSG_VERSION, runId, items });
+  if (r.results.some((item) => item.undoable)) state.lastUndo = fp;
   return r.results;
 }
 
@@ -168,7 +172,7 @@ export async function executePlan(fp: FormPlan): Promise<void> {
   }
   fp.state = 'running';
   fp.results = [];
-  fp.autoAdded = [];
+  fp.additional = [];
   fp.stopped = undefined;
   setPendingFocus(anchorOf(`sec:${fp.sectionKey}`));
   render();
@@ -196,22 +200,33 @@ export async function executePlan(fp: FormPlan): Promise<void> {
       const oldPaths = new Set(fp.items.map((x) => x.path).filter(Boolean));
       const sr = await send<Extract<Response, { type: 'rc/scan' }>>({ type: 'rc/scan', version: MSG_VERSION, adapterId: domId(), sectionKey: fp.sectionKey, hints: currentDef()?.hints });
       const fs = sr.fields.filter((f) => f.sectionKey === fp.sectionKey && f.formIndex === fp.formIndex);
-      const pre = buildPlan(fs, { profile: state.profile!, adapter: state.adapter, collection: sectionCollection(fp.sectionKey) ?? 'single', record: fp.record });
+      const context = { profile: state.profile!, adapter: state.adapter, collection: sectionCollection(fp.sectionKey) ?? ('single' as const), record: fp.record, allowOverwrite: state.settings?.allowOverwrite };
+      const pre = buildPlan(fs, context);
       const merged = await probeAndMerge(fs, pre);
-      const plan2 = buildPlan(merged, { profile: state.profile!, adapter: state.adapter, collection: sectionCollection(fp.sectionKey) ?? 'single', record: fp.record });
+      const plan2 = buildPlan(merged, context);
       restItems = [];
       for (const it of plan2) {
         if (!it.path) continue;
         const prev = confirmedByPath.get(it.path);
-        if (prev) {
-          // 用户已确认的值，换成新控件 key
-          if (it.skipReason === 'has-value') continue;
-          restItems.push({ ...prev, fieldKey: it.fieldKey, kind: it.kind });
+        if (prev && it.skipReason !== 'duplicate') {
+          confirmedByPath.delete(it.path);
+          if (prev.kind !== it.kind && it.level === 'high' && it.value) {
+            fp.additional.push(it);
+            continue;
+          }
+          if (it.level === 'skip' || it.level === 'low' || prev.kind !== it.kind) {
+            fp.results.push({ fieldKey: it.fieldKey, label: it.label, status: 'skipped', reason: it.skipReason ?? 'low-confidence' });
+            continue;
+          }
+          const old = fp.items.find((x) => x.fieldKey === prev.fieldKey);
+          if (old) old.fieldKey = it.fieldKey;
+          restItems.push({ ...prev, fieldKey: it.fieldKey });
         } else if (!oldPaths.has(it.path) && it.level === 'high' && it.value && !it.longtext) {
-          // 选择学历后新出现的条件字段（高置信）：属于同一条已确认记录，一并填写
-          restItems.push({ fieldKey: it.fieldKey, label: it.label, kind: it.kind, value: it.value });
-          fp.autoAdded!.push(it.label);
+          fp.additional.push(it);
         }
+      }
+      for (const prev of confirmedByPath.values()) {
+        fp.results.push({ fieldKey: prev.fieldKey, label: prev.label, status: 'skipped', reason: 'unrecognized' });
       }
       // 其他区块的计划因重新扫描而失效
       for (const [k, p] of state.plans) if (p !== fp && p.state === 'preview') state.plans.delete(k);
@@ -230,39 +245,74 @@ export async function executePlan(fp: FormPlan): Promise<void> {
   }
 }
 
-export async function undoPlan(fp: FormPlan): Promise<void> {
+export async function fillAdditional(fp: FormPlan, selected: PlanItem[]): Promise<void> {
+  if (state.busy || !selected.length) return;
   state.busy = true;
+  render();
   try {
-  const all: ExecResult[] = [];
-  for (const id of [...fp.runIds].reverse()) {
-    const r = await send<Extract<Response, { type: 'rc/undo' }>>({ type: 'rc/undo', version: MSG_VERSION, runId: id });
-    all.push(...r.results);
-  }
-  fp.runIds = [];
-  const ok = all.filter((r) => r.status === 'ok').length;
-  const kept = all.filter((r) => r.status !== 'ok');
-  toast(`已撤销 ${ok} 项${kept.length ? `，${kept.length} 项未撤销（见结果）` : ''}`, kept.length ? 'warn' : 'ok', 5000);
-  fp.results = [...(fp.results ?? []), ...kept.map((k) => ({ ...k, label: `撤销：${k.label}` }))];
+    const results = await runExec(fp, selected.map((it) => ({
+      fieldKey: it.fieldKey, label: it.label, kind: it.kind, value: it.value!, allowOverwrite: state.settings?.allowOverwrite,
+    })));
+    fp.results?.push(...results);
+    fp.items.push(...selected);
+    fp.additional = fp.additional?.filter((it) => !selected.includes(it));
+  } catch (e) {
+    toast(e instanceof Error ? e.message : String(e), 'error');
   } finally { state.busy = false; render(); }
 }
 
-export async function retryWithCandidate(fp: FormPlan, res: ExecResult, cand: string): Promise<void> {
+export async function undoPlan(fp: FormPlan): Promise<void> {
+  if (state.busy) return;
   state.busy = true;
+  render();
   try {
-  const it = fp.items.find((x) => x.fieldKey === res.fieldKey);
-  const kind = it?.kind ?? 'select';
-  const segs = cand.split(' / ');
-  const value: FillValue =
-    it?.value?.t === 'popup-pick' && segs.length === 2
-      ? { t: 'popup-pick', names: [segs[1]], path: [segs[0], segs[1]] }
-      : kind === 'remote-select' && it?.value?.t === 'remote-option'
-        ? { t: 'remote-option', query: it.value.query, accept: [cand] }
-        : kind === 'radio-button'
-          ? { t: 'radio', text: cand }
-          : { t: 'option', text: cand, search: cand };
-  const r = await runExec(fp, [{ fieldKey: res.fieldKey, label: res.label, kind, value }]);
-  fp.results = (fp.results ?? []).map((x) => (x.fieldKey === res.fieldKey ? r[0] : x));
-  } finally { state.busy = false; render(); }
+    const all: ExecResult[] = [];
+    for (const id of [...fp.runIds].reverse()) {
+      const r = await send<Extract<Response, { type: 'rc/undo' }>>({ type: 'rc/undo', version: MSG_VERSION, runId: id });
+      all.push(...r.results);
+      fp.runIds = fp.runIds.filter((run) => run !== id);
+    }
+    if (state.lastUndo === fp) state.lastUndo = undefined;
+    const ok = all.filter((r) => r.status === 'ok').length;
+    const kept = all.filter((r) => r.status !== 'ok');
+    toast(`已撤销 ${ok} 项${kept.length ? `，${kept.map((r) => r.label).join('、')}需要手动核对` : ''}`, kept.length ? 'warn' : 'ok', 5000);
+    fp.results = [...(fp.results ?? []), ...kept.map((k) => ({ ...k, label: `撤销：${k.label}` }))];
+  } catch (e) {
+    toast(e instanceof Error ? e.message : String(e), 'error');
+  } finally {
+    state.busy = false;
+    render();
+  }
+}
+
+export async function retryWithCandidate(fp: FormPlan, res: ExecResult, cand: string, remember = false): Promise<void> {
+  if (state.busy) return;
+  state.busy = true;
+  render();
+  try {
+    const item = fp.items.find((x) => x.fieldKey === res.fieldKey);
+    if (!item) return;
+    const option = schoolOption(state.url, item);
+    const segments = cand.split(' / ');
+    let value: FillValue = { t: 'option', text: cand, search: cand };
+    if (item.value?.t === 'popup-pick' && segments.length === 2) {
+      value = { t: 'popup-pick', names: [segments[1]], path: [segments[0], segments[1]] };
+    } else if (option || item.value?.t === 'remote-option') {
+      const query = item.value?.t === 'remote-option' ? item.value.query : option!.query;
+      value = { t: 'remote-option', query, accept: [cand] };
+    } else if (item.kind === 'radio-button') {
+      value = { t: 'radio', text: cand };
+    }
+    const [result] = await runExec(fp, [{ fieldKey: res.fieldKey, label: res.label, kind: item.kind, value, allowOverwrite: state.settings?.allowOverwrite }]);
+    if (!result) return;
+    fp.results = (fp.results ?? []).map((x) => x.fieldKey === res.fieldKey ? result : x);
+    if (remember && option && result.status === 'ok') await chrome.storage.local.set({ [option.key]: cand });
+  } catch (e) {
+    toast(e instanceof Error ? e.message : String(e), 'error');
+  } finally {
+    state.busy = false;
+    render();
+  }
 }
 
 /** 采纳大模型挑出的选项：这一项变成“中”，默认勾选，理由里写明来源。返回采纳的项数。 */

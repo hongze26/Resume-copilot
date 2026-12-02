@@ -58,7 +58,7 @@ export function kindCompatible(vt: ValueType, kind: ControlKind): boolean {
     case 'skill':
       return kind === 'custom-popup' || choice || textual;
     case 'school':
-      return kind === 'remote-select' || kind === 'select' || textual;
+      return choice || textual;
     case 'has-level':
       return kind === 'radio-button' || kind === 'radio' || choice;
     case 'manual':

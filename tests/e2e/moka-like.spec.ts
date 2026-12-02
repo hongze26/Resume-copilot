@@ -137,8 +137,8 @@ test('平台提示：下拉、年月、起止、至今、搜索框都能填上�
   // 第一份教育表单对应档案第一条（本科）
   expect(v['教育背景#0.学历']).toBe('本科');
   expect(v['教育背景#0.就读时间']).toBe('2021-9~2025-6');
-  // 学校：候选里没有一字不差的，选了最接近的；专业完全相等
-  expect(v['教育背景#0.学校名称']).toBe('示例财经大学（主校区）');
+  // 学校出现不同校区时保留空值，专业完全相等时可直接填写。
+  expect(v['教育背景#0.学校名称'] ?? '').toBe('');
   expect(v['教育背景#0.专业名称']).toBe('会计学');
   // 排名 15/180 → 前10%
   expect(v['教育背景#0.专业排名']).toBe('前10%');
@@ -152,8 +152,17 @@ test('平台提示：下拉、年月、起止、至今、搜索框都能填上�
   await expect(page.locator('[class*="sd-Dropdown-dropdown"]')).toHaveCount(0);
   expect(fx.submits).toBe(0);
   expect(externalRequests(requests)).toEqual([]);
-  // 学校那一项在结果里提示核对
-  await expect(panel.locator('.section-card:has(h2:text-is("教育背景"))')).toContainText('选了最接近的');
+  const edu = panel.locator('.section-card:has(h2:text-is("教育背景"))');
+  const result = edu.locator('.result').filter({ hasText: '学校名称' });
+  await result.getByRole('checkbox').check();
+  await result.getByRole('button', { name: '改选“示例财经大学（主校区）”' }).click();
+  await expect.poll(async () => (await values(page)).values['教育背景#0.学校名称']).toBe('示例财经大学（主校区）');
+  await page.reload();
+  await scan(panel);
+  const schoolRow = row(panel, '教育背景', '学校名称');
+  await expect(schoolRow.locator('select option:checked')).toHaveText('示例财经大学（主校区）');
+  await edu.getByRole('button', { name: /填写选中的/ }).first().click();
+  await expect.poll(async () => (await values(page)).values['教育背景#0.学校名称'], { timeout: 60_000 }).toBe('示例财经大学（主校区）');
 });
 
 test('平台提示：多条经历排在同一页，添加一条后第二份表单对应档案第二条', async ({ context, extensionId }) => {
@@ -247,11 +256,11 @@ test('定制适配器带页面结构提示：中性类名的页面按提示找�
   await setProfile(context, extensionId, sampleProfile());
   const helper = await context.newPage();
   await helper.goto(`chrome-extension://${extensionId}/panel.html?tabId=-1`);
-  await helper.evaluate(async () => {
+  await helper.evaluate(async (host) => {
     const now = new Date().toISOString();
     const hints = { section: '.fm-block', sectionTitle: '.fm-head', group: '.fm-group', item: '.fm-item', title: ':scope > .fm-title', popup: '.x-pop', option: '.x-opt' };
-    await chrome.storage.local.set({ customAdapters: [{ id: 'custom-fixture', name: '仿站提示', hosts: ['127.0.0.1:4173'], createdAt: now, updatedAt: now, sections: [], fields: [], hints }] });
-  });
+    await chrome.storage.local.set({ customAdapters: [{ id: 'custom-fixture', name: '仿站提示', hosts: [host], createdAt: now, updatedAt: now, sections: [], fields: [], hints }] });
+  }, new URL(FIXTURE).host);
   await helper.close();
   const { page, panel } = await openWithPanel(context, extensionId, PLAIN);
   await expect(panel.getByTestId('adapter-bar').getByRole('button', { name: '仿站提示' })).toHaveClass(/chip-active/);

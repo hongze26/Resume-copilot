@@ -108,7 +108,7 @@ export interface PlanItem {
   value?: FillValue; // 高置信时的写入值
   display?: string; // 值的显示文字
   candidates?: Candidate[]; // 中置信：用户必须选定
-  needsDetail?: 'day'; // 日期需要用户补充“日”
+  needsDetail?: 'day' | 'option';
   skipReason?: SkipReason;
   sensitivity: Sensitivity;
   longtext?: boolean;

@@ -12,7 +12,7 @@ import { guessSection, isResumeSectionTitle, sectionCore } from '../../core/matc
 import { norm } from '../../core/normalize/text';
 import { isVisible, safeClick, text, waitFor } from '../dom';
 import { hintsFor, matchesSafe, q } from '../platform';
-import { labelOf, readableDocuments } from '../scan';
+import { isRadioGroupLegend, labelOf, readableDocuments } from '../scan';
 import type { FormContainer, SectionHandle, SiteDom } from './types';
 
 const HEADING_SEL = 'h1, h2, h3, h4, legend, .section-title, [class*="section-title"], [class*="SectionTitle"], .el-card__header, .ivu-card-head, .arco-card-header';
@@ -90,6 +90,7 @@ function headingsIn(doc: Document): Element[] {
   const out = new Set<Element>();
   const ok = (e: Element) => isVisible(e) && !e.closest(NOT_HEADING) && !e.closest(DIALOG_SEL);
   for (const h of Array.from(doc.querySelectorAll(HEADING_SEL))) {
+    if (h.tagName === 'LEGEND' && isRadioGroupLegend(h)) continue;
     const t = text(h);
     if (t.length > 0 && t.length <= 20 && ok(h)) out.add(h);
   }
@@ -170,11 +171,11 @@ function computeLayout(): Layout {
   const used = new Set<string>();
   const sections: SectionHandle[] = [];
   const docs = readableDocuments();
-  docs.forEach((doc, di) => {
+  docs.forEach((doc) => {
     const hs = headingsIn(doc);
     // 第一个标题之前就有表单项（或页面没有区块标题）：用导航高亮项（或网页标题）作为整页区块
-    if (di === 0 && firstControlBefore(doc, hs[0])) {
-      const title = pageTitle(doc) || sectionCore(doc.title).slice(0, 20) || '本页';
+    if (firstControlBefore(doc, hs[0])) {
+      const title = pageTitle(doc) || sectionCore(doc.defaultView?.frameElement?.getAttribute('title') || doc.title).slice(0, 40) || '本页';
       sections.push({ key: keyed('page', title, used), title, el: doc.body });
     }
     for (const h of hs) {
@@ -371,8 +372,24 @@ export const genericDom: SiteDom = {
   },
   readSavedRecords(section) {
     // 只用于和档案记录比对“页面上是否已有这条”（学校名、单位名），不保存、不外发
-    const body = section.el.ownerDocument.body as HTMLElement;
-    return [(body.innerText ?? text(body)).slice(0, 30000)];
+    const sections = layout().sections;
+    const own = sections.find((s) => s.key === section.key);
+    if (!own || own.key.startsWith('dlg:')) return [];
+    const doc = own.el.ownerDocument;
+    const within = inRange(own, sections);
+    const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+    const values = new Map<Element, string[]>();
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      const el = n.parentElement;
+      const value = n.textContent?.trim();
+      if (value && el && within(el) && !el.closest('script, style, select, textarea, nav, [role="dialog"], [data-rc-overlay]') && isVisible(el)) {
+        const row = el.closest('tr, li, [role="row"]') ?? el;
+        const parts = values.get(row) ?? [];
+        parts.push(value);
+        values.set(row, parts);
+      }
+    }
+    return [...values.values()].map((parts) => parts.join(' '));
   },
   async openForm(section) {
     const lay = layout();

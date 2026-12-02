@@ -13,6 +13,7 @@ interface UndoEntry {
   kind: string;
   el: Element;
   before: string;
+  previousOption?: string | null;
   after: string;
   value: ExecItem['value'];
 }
@@ -63,6 +64,8 @@ export async function execute(runId: string, items: ExecItem[], onProgress?: (do
       const el = reg.el;
       const kind = it.kind;
       const before = snapshot(el, kind);
+      const select = kind === 'native-select' ? el as HTMLSelectElement : undefined;
+      const previousOption = select ? select.options[select.selectedIndex]?.value ?? null : undefined;
       if (before.trim() !== '' && !it.allowOverwrite) {
         // 网站已自动带出同样的值（如选了境外院校后“是否有海外学习经历”自动为“有”）：视为完成，依赖字段不算失败
         const want = it.value.t === 'text' || it.value.t === 'option' || it.value.t === 'radio' ? [it.value.text, ...(('accept' in it.value && it.value.accept) || [])] : [];
@@ -81,13 +84,13 @@ export async function execute(runId: string, items: ExecItem[], onProgress?: (do
         const r = await drive(el, kind, it.value);
         const after = snapshot(el, kind);
         if (r.ok) {
-          log.push({ key: it.fieldKey, label: it.label, kind, el, before, after, value: it.value });
+          log.push({ key: it.fieldKey, label: it.label, kind, el, before, previousOption, after, value: it.value });
           results.push({ fieldKey: it.fieldKey, label: it.label, status: 'ok', undoable: true, ...(r.detail ? { detail: r.detail } : {}) });
           if (r.warn) mark(el, 'medium', '选了最接近的，请核对');
           else mark(el, 'ok');
         } else {
           // 失败但页面已被改动（少见）：同样记录，允许撤销
-          if (after !== before) log.push({ key: it.fieldKey, label: it.label, kind, el, before, after, value: it.value });
+          if (after !== before) log.push({ key: it.fieldKey, label: it.label, kind, el, before, previousOption, after, value: it.value });
           results.push({ fieldKey: it.fieldKey, label: it.label, status: 'failed', reason: r.reason, detail: r.detail, candidates: r.candidates, undoable: after !== before });
           mark(el, 'fail');
         }
@@ -129,7 +132,17 @@ export async function undo(runId?: string): Promise<ExecResult[]> {
         continue;
       }
       let ok = false;
-      if (e.before.trim() === '') {
+      if (e.kind === 'native-select' && e.previousOption !== undefined) {
+        const select = e.el as HTMLSelectElement;
+        const index = Array.from(select.options).findIndex((o) => o.value === e.previousOption);
+        if (e.previousOption === null || index >= 0) {
+          select.selectedIndex = index;
+          select.dispatchEvent(new Event('input', { bubbles: true }));
+          select.dispatchEvent(new Event('change', { bubbles: true }));
+          await settle();
+          ok = (select.options[select.selectedIndex]?.value ?? null) === e.previousOption;
+        }
+      } else if (e.before.trim() === '') {
         if (e.kind === 'text' || e.kind === 'textarea' || e.kind === 'number') {
           ok = (await drive(e.el, e.kind, { t: 'text', text: '' }).catch(() => ({ ok: false }))).ok || snapshot(e.el, e.kind) === '';
         } else {

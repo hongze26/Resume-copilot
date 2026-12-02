@@ -12,6 +12,9 @@ import {
   type CustomCollection,
   type LocalMapping,
 } from '../../adapters/custom';
+import { kindCompatible } from '../../core/matcher/score';
+import { RULES_BY_KEY } from '../../core/matcher/semantic';
+import { sectionCore } from '../../core/matcher/sections';
 import type { FieldDescriptor } from '../../core/plan/types';
 import { HINT_KEYS, HINT_LABEL, sanitizeHints } from '../../core/platform-hints';
 import type { CustomField as ProfileCustomField } from '../../core/profile/types';
@@ -29,6 +32,55 @@ function modal(cls = ''): { dlg: HTMLDialogElement; close: () => void } {
   dlg.addEventListener('cancel', close);
   document.body.append(dlg);
   return { dlg, close };
+}
+
+export async function editFieldMapping(
+  host: string, adapterId: string | undefined, field: FieldDescriptor, title: string,
+  collection: CustomCollection, custom: ProfileCustomField[], isCurrent: () => boolean,
+): Promise<CustomAdapterDef | undefined> {
+  const all = await loadCustomAdapters();
+  const previous = all.find((d) => d.id === adapterId);
+  const section = previous?.sections.find((s) => sectionCore(s.title) === sectionCore(title));
+  const matches = (f: CustomAdapterDef['fields'][number]) => f.section === section?.key && (f.label === field.label || (!!field.id && f.id === field.id));
+  const existing = previous?.fields.find(matches);
+  const { dlg, close } = modal();
+  const select = h('select', { 'aria-label': '对应的档案字段' });
+  select.append(h('option', { value: '' }, '使用自动识别'));
+  for (const p of pathsForCollection(collection, custom)) {
+    if (kindCompatible(RULES_BY_KEY[p.path]?.valueType ?? 'text', field.kind)) {
+      select.append(h('option', { value: p.path }, p.desc));
+    }
+  }
+  select.value = existing?.path ?? '';
+  const path = await new Promise<string | undefined>((resolve) => {
+    const finish = (v?: string) => { close(); resolve(v); };
+    dlg.addEventListener('cancel', () => resolve(undefined), { once: true });
+    dlg.append(
+      h('h3', {}, `“${field.label}”对应档案哪一项？`),
+      h('p', { class: 'small muted' }, `本机记住 ${host} 的“${title}”区块里这个字段的对应关系。填写时读取最新档案。`),
+      select,
+      h('div', { class: 'dialog-actions' },
+        h('button', { class: 'btn', onclick: () => finish() }, '取消'),
+        h('button', { class: 'btn btn-primary', onclick: () => finish(select.value) }, '保存对应关系')),
+    );
+    dlg.showModal();
+  });
+  if (path === undefined || (!path && !existing) || !isCurrent()) return;
+  const defs = await loadCustomAdapters();
+  const now = new Date().toISOString();
+  const def = defs.find((d) => d.id === adapterId) ?? {
+    id: newCustomId(), name: host, hosts: [host], createdAt: now, updatedAt: now, sections: [], fields: [],
+  } as CustomAdapterDef;
+  let sec = def.sections.find((s) => sectionCore(s.title) === sectionCore(title));
+  if (!sec) {
+    sec = { key: field.sectionKey!, title, collection };
+    def.sections.push(sec);
+  }
+  def.fields = def.fields.filter((f) => !(f.section === sec.key && (f.label === field.label || (!!field.id && f.id === field.id))));
+  if (path) def.fields.push({ section: sec.key, label: field.label, path });
+  def.updatedAt = now;
+  await saveCustomAdapters([def, ...defs.filter((d) => d.id !== def.id)]);
+  return def;
 }
 
 export interface GenerateContext {

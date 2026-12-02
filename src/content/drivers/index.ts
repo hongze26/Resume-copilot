@@ -14,7 +14,8 @@ import type { DriverResult } from './common';
 import { clearElement, closeSelectEl, driveElement, fillAutocomplete, isElementControl, probeElement, snapshotElement } from './element';
 import { fillSitePopup, fillSRegion, hasSRegion, isSitePopupHost } from './sui';
 import { fillNativeDate, inputOf, isNativeDate } from './common';
-import { setNativeValue, settle } from '../dom';
+import { isTag, setNativeValue, settle } from '../dom';
+import { radioGroup } from '../scan';
 import { clearGeneric, closeGeneric, driveGeneric, isGenericControl, probeGeneric, snapshotGenericControl } from './generic';
 
 export type { DriverResult } from './common';
@@ -47,6 +48,15 @@ export function snapshot(el: Element, kind: string): string {
 
 /** 清空控件（撤销用）。不能安全清空时返回 false。 */
 export function clearControl(el: Element, kind: string): Promise<boolean> {
+  if (kind === 'radio' && isTag(el, 'INPUT')) {
+    const group = radioGroup(el);
+    const selected = group.find((input) => input.checked);
+    if (!selected) return Promise.resolve(true);
+    selected.checked = false;
+    selected.dispatchEvent(new Event('input', { bubbles: true }));
+    selected.dispatchEvent(new Event('change', { bubbles: true }));
+    return settle().then(() => !group.some((input) => input.checked));
+  }
   if (isGenericControl(el)) return clearGeneric(el, kind);
   if (isNativeDate(el)) {
     setNativeValue(el, '');

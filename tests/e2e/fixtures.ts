@@ -3,7 +3,7 @@ import { test as base, chromium, expect, type BrowserContext, type Page, type Re
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 
-export const FIXTURE = 'http://127.0.0.1:4173';
+export const FIXTURE = `http://127.0.0.1:${process.env.FIXTURE_PORT ?? 4173}`;
 
 type Fixtures = {
   context: BrowserContext;

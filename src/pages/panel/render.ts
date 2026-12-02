@@ -1,7 +1,8 @@
 // 侧边栏界面：站点信息、档案状态、区块与计划、结果、适配器栏、设置。每次 render() 整体重绘。
 import { ADAPTERS } from '../../adapters/registry';
 import type { CustomAdapterDef } from '../../adapters/custom';
-import { deleteAdapter, openReview, renameAdapter, startGenerate } from './custom-ui';
+import { deleteAdapter, editFieldMapping, openReview, renameAdapter, startGenerate } from './custom-ui';
+import type { FieldDescriptor } from '../../core/plan/types';
 import { MSG_VERSION, type Response, type SectionInfoMsg } from '../../core/messages';
 import { displayDate, parseDate, type DateParts } from '../../core/normalize/date';
 import { summarize } from '../../core/plan/plan';
@@ -11,13 +12,14 @@ import { validateProfile } from '../../core/profile/validate';
 import { saveSettings } from '../shared/storage';
 import { clear, downloadText, h, toast } from '../shared/ui';
 import { LEVEL_ZH, COLLECTION_ZH } from './labels';
-import { state, customDefs, setCustomDefs, adapterOverride, pickAdapter, isCustom, currentDef, isGenericFlow, inlineGroups, domId, working, resetPageState, type Choice, type FormPlan } from './state';
+import { state, customDefs, setCustomDefs, adapterOverride, pickAdapter, isCustom, currentDef, isGenericFlow, inlineGroups, domId, applySections, working, resetPageState, type Choice, type FormPlan } from './state';
 import { pickCandidates } from '../../core/ai-pick';
 import { startAiPick } from './ai-pick-ui';
 import { app, withAnchor } from './scroll';
 import { send, ensureContent } from './bridge';
 import { sectionCollection, orderedRecords, recordTitle, recordStatus, boundRecord } from './records';
-import { doScan, executePlan, undoPlan, retryWithCandidate, openForm, applyPicks } from './flow';
+import { doScan, planFor, probeAndMerge, highlight, executePlan, fillAdditional, undoPlan, retryWithCandidate, openForm, applyPicks } from './flow';
+import { restoreOptions, schoolOption } from './option-memory';
 import { requestTabAccess, resumePendingActivation } from './tabs';
 
 // ---------------- 渲染 ----------------
@@ -78,6 +80,49 @@ export function dayInput(fp: FormPlan, it: PlanItem, c: Choice, rerender: () => 
   return inp;
 }
 
+async function adjustField(fp: FormPlan, field: FieldDescriptor): Promise<void> {
+  if (working() || !state.profile || state.tabId === undefined) return;
+  const owner = state;
+  const revision = state.pageRevision;
+  const url = state.url;
+  const current = () => owner === state && revision === state.pageRevision && owner.url === url;
+  const section = state.sections.find((s) => s.key === fp.sectionKey);
+  if (!section) return;
+  state.busy = true;
+  render();
+  try {
+    const def = await editFieldMapping(safeHost(), currentDef()?.id, field, section.title,
+      sectionCollection(fp.sectionKey) ?? 'single', state.profile.custom ?? [], current);
+    if (!def || !current()) return;
+    setCustomDefs([def, ...customDefs.filter((d) => d.id !== def.id)]);
+    adapterOverride.set(state.tabId, def.id);
+    state.adapter = pickAdapter(state.url, state.tabId);
+    applySections(state.sections);
+    for (const old of [...state.plans.values()]) {
+      if (old.state !== 'preview' || old.sectionKey !== fp.sectionKey) continue;
+      const fields = state.fields.filter((f) => f.sectionKey === old.sectionKey && f.formIndex === old.formIndex);
+      const pre = planFor(old.sectionKey, old.formIndex, fields);
+      const probed = await probeAndMerge(fields, pre.items.filter((it) => it.label === field.label));
+      if (!current()) break;
+      const next = planFor(old.sectionKey, old.formIndex, probed);
+      await restoreOptions(state.url, [next]);
+      for (const it of next.items) {
+        const prior = old.items.find((p) => p.fieldKey === it.fieldKey);
+        const choice = old.choices.get(it.fieldKey);
+        if (it.label !== field.label && prior?.path === it.path && prior?.level === it.level && choice) next.choices.set(it.fieldKey, choice);
+      }
+      if (!current()) return;
+      state.plans.set(old.id, next);
+    }
+    await highlight([...state.plans.values()].flatMap((p) => p.items));
+  } catch (e) {
+    toast(e instanceof Error ? e.message : String(e), 'error');
+  } finally {
+    owner.busy = false;
+    render();
+  }
+}
+
 export function renderRow(fp: FormPlan | null, it: PlanItem, canExec: boolean, rerender: () => void): HTMLElement {
   const c = fp?.choices.get(it.fieldKey) ?? { checked: false };
   const actionable = canExec && (it.level === 'high' || it.level === 'medium') && fp?.state === 'preview';
@@ -113,6 +158,19 @@ export function renderRow(fp: FormPlan | null, it: PlanItem, canExec: boolean, r
     valueEl = h('div', { class: 'row-value muted small' }, it.skipReason ? SKIP_REASON_ZH[it.skipReason] : '未识别');
   }
 
+  const memoryKey = fp?.remembered?.get(it.fieldKey);
+  if (memoryKey && actionable) valueEl.append(h('button', { class: 'btn btn-small', disabled: working(), onclick: async () => {
+    await chrome.storage.local.remove(memoryKey);
+    await doScan();
+  } }, '忘记此选择'));
+
+  const field = fp && state.fields.find((f) => f.key === it.fieldKey);
+  const teachable = fp && fp.state === 'preview' && (isCustom() || state.adapter?.id === 'generic') &&
+    field?.label && !['upload', 'checkbox', 'unknown'].includes(field.kind) && !field.disabled && !(field.readonly && ['text', 'number', 'textarea'].includes(field.kind)) && !field.manualNote && it.skipReason !== 'manual' &&
+    fp.items.filter((p) => p.label === it.label).length === 1;
+  const adjust = teachable ? h('button', { class: 'btn btn-small', disabled: working(), onclick: () => void adjustField(fp, field) }, '指定档案字段') : null;
+  if (adjust && it.level === 'low') valueEl.append(adjust);
+
   return h(
     'div',
     { class: `row row-${it.level}`, 'data-field': it.fieldKey },
@@ -121,7 +179,7 @@ export function renderRow(fp: FormPlan | null, it: PlanItem, canExec: boolean, r
     badge(it.level),
     valueEl,
     it.reasons.length
-      ? h('details', {}, h('summary', {}, '依据'), h('ul', { class: 'reasons' }, ...it.reasons.map((r) => h('li', {}, r))))
+      ? h('details', {}, h('summary', {}, '依据'), h('ul', { class: 'reasons' }, ...it.reasons.map((r) => h('li', {}, r))), it.level !== 'low' ? adjust : null)
       : null,
   );
 }
@@ -132,18 +190,39 @@ export function renderResults(fp: FormPlan): HTMLElement {
   const wrap = h('div', { class: 'exec-bar' });
   if (fp.stopped) wrap.append(h('div', { class: 'banner banner-error' }, fp.stopped));
   wrap.append(h('div', {}, h('strong', {}, `已填写 ${ok} 项`), res.length - ok ? `，${res.length - ok} 项未填写` : ''));
-  if (fp.autoAdded?.length) wrap.append(h('div', { class: 'small muted' }, `选择学历后新出现的字段已一并填写：${fp.autoAdded.join('、')}`));
+  if (fp.additional?.length) {
+    const extra = h('fieldset', { class: 'additional-fields', disabled: working() }, h('legend', {}, '页面新增的字段'));
+    const selected = new Set(fp.additional.filter((it) => fp.choices.get(it.fieldKey)?.checked !== false));
+    const fill = h('button', { class: 'btn', disabled: !selected.size, onclick: () => void fillAdditional(fp, [...selected]) }, '填写勾选的新增字段');
+    for (const it of fp.additional) {
+      const cb = h('input', { type: 'checkbox', checked: selected.has(it) });
+      cb.onchange = () => {
+        fp.choices.set(it.fieldKey, { checked: cb.checked, value: it.value });
+        if (cb.checked) selected.add(it);
+        else selected.delete(it);
+        fill.disabled = !selected.size;
+      };
+      extra.append(h('label', { class: 'row' }, cb, it.label, valueDisplay(it.value, it.display)));
+    }
+    extra.append(fill);
+    wrap.append(extra);
+  }
   const list = h('ul', { class: 'results' });
   for (const r of res) {
     const why = r.reason ? SKIP_REASON_ZH[r.reason] : '';
     const li = h('li', { class: `result result-${r.status}` }, h('span', {}, r.label, r.status !== 'ok' ? ` — ${why}${r.detail ? `：${r.detail}` : ''}` : r.detail ? `（${r.detail}）` : ''));
     if (r.status === 'failed' && r.candidates && r.candidates.length && state.adapter?.allowExecute) {
+      const item = fp.items.find((it) => it.fieldKey === r.fieldKey);
+      const remember = h('input', { type: 'checkbox' });
+      if (item && schoolOption(state.url, item)) {
+        li.append(h('label', { class: 'small' }, remember, '在本机记住下方选择，供这个网站下次使用'));
+      }
       li.append(
         h(
           'div',
           { class: 'cands' },
           h('span', { class: 'small muted' }, '页面候选：'),
-          ...r.candidates.slice(0, 8).map((cd) => h('button', { class: 'btn btn-small', onclick: () => void retryWithCandidate(fp, r, cd) }, `改选“${cd}”`)),
+          ...r.candidates.slice(0, 8).map((cd) => h('button', { class: 'btn btn-small', disabled: working(), onclick: () => void retryWithCandidate(fp, r, cd, remember.checked) }, `改选“${cd}”`)),
         ),
       );
     }
@@ -164,8 +243,8 @@ export function renderResults(fp: FormPlan): HTMLElement {
     h(
       'div',
       { class: 'scan-row' },
-      fp.runIds.length ? h('button', { class: 'btn', onclick: () => void undoPlan(fp) }, '撤销本次填写') : null,
-      h('button', { class: 'btn', onclick: () => void doScan() }, '重新扫描'),
+      fp.runIds.length ? h('button', { class: 'btn', disabled: working(), onclick: () => void undoPlan(fp) }, '撤销本次填写') : null,
+      h('button', { class: 'btn', disabled: working(), onclick: () => void doScan() }, '重新扫描'),
     ),
   );
   return wrap;
@@ -288,23 +367,24 @@ export function renderSection(sec: SectionInfoMsg): HTMLElement | null {
     const list = h('ul', { class: 'records' });
     recs.forEach((r, i) => {
       const st = recordStatus(sec.key, col, r);
-      const isActive = active?.id === r.id && st === 'pending';
+      const isActive = active?.id === r.id;
       list.append(
         h(
           'li',
           {
             class: inline ? `record ${i < plans.length ? 'record-active' : ''}` : `record ${st !== 'pending' ? 'record-done' : ''} ${isActive ? 'record-active' : ''} ${generic ? 'record-pick' : ''}`,
-            title: generic && !inline ? '用这一条填写当前展开的表单' : undefined,
-            onclick: generic && !inline
+            title: !inline ? '用这一条填写当前展开的表单' : undefined,
+            onclick: !inline && !working()
               ? () => {
                   state.doneRecords.delete(r.id);
+                  state.selectedRecord.set(sec.key, r.id);
                   state.activeRecord.set(sec.key, r.id);
                   void doScan();
                 }
               : undefined,
           },
           h('span', {}, h('span', { class: 'record-title' }, `第 ${i + 1} 条：${recordTitle(col, r)}`)),
-          h('span', { class: 'small muted' }, inline ? (i < plans.length ? `网页上第 ${i + 1} 份表单` : '网页上还没有对应的表单') : st === 'done' ? '本次已保存' : st === 'on-page' ? '页面中已存在' : isActive ? '当前' : '待填写'),
+          h('span', { class: 'small muted' }, inline ? (i < plans.length ? `网页上第 ${i + 1} 份表单` : '网页上还没有对应的表单') : st === 'done' ? '本次已保存' : isActive ? '当前' : st === 'on-page' ? '页面中已存在' : '待填写'),
         ),
       );
     });
@@ -313,13 +393,13 @@ export function renderSection(sec: SectionInfoMsg): HTMLElement | null {
     if (inline) {
       card.append(h('p', { class: 'small muted' }, '这个网站的多条经历排在同一页：网页上第 N 份表单对应档案第 N 条。'));
       if (recs.length > plans.length && sec.hasAdd) {
-        card.append(h('button', { class: 'btn', 'data-testid': 'inline-add', disabled: state.busy, onclick: () => void openForm(sec.key) }, `在网页上点“添加”并重新扫描（还差 ${recs.length - plans.length} 条）`));
+        card.append(h('button', { class: 'btn', 'data-testid': 'inline-add', disabled: working(), onclick: () => void openForm(sec.key) }, `在网页上点“添加”并重新扫描（还差 ${recs.length - plans.length} 条）`));
       }
     } else if (generic) {
       if (plans.length > 0) {
         if (recs.length > 1) card.append(h('p', { class: 'small muted' }, '点上面的某一条，可改用那一条填写当前展开的表单。'));
       } else if (active && sec.hasAdd) {
-        card.append(h('button', { class: 'btn btn-primary', disabled: state.busy, onclick: () => void openForm(sec.key) }, `添加并准备第 ${recs.indexOf(active) + 1} 条：${recordTitle(col, active)}`));
+        card.append(h('button', { class: 'btn btn-primary', disabled: working(), onclick: () => void openForm(sec.key) }, `添加并准备第 ${recs.indexOf(active) + 1} 条：${recordTitle(col, active)}`));
       } else if (!active && recs.length > 0) {
         card.append(h('div', { class: 'banner banner-ok' }, '档案中的记录在页面上都已能找到。如需修改某一条，请在页面上点它的“编辑”，再点“重新扫描本页”。'));
       } else if (recs.length > 0) {
@@ -330,7 +410,7 @@ export function renderSection(sec: SectionInfoMsg): HTMLElement | null {
         card.append(h('div', { class: 'banner banner-warn' }, '这个区块里有一份未保存的表单。请先在页面上保存或取消，再继续。'));
       } else if (active && state.adapter?.allowExecute) {
         card.append(
-          h('button', { class: 'btn btn-primary', disabled: state.busy, onclick: () => void openForm(sec.key) }, sec.openForms > 0 ? `扫描并准备：${recordTitle(col, active)}` : `添加并准备第 ${recs.indexOf(active) + 1} 条：${recordTitle(col, active)}`),
+          h('button', { class: 'btn btn-primary', disabled: working(), onclick: () => void openForm(sec.key) }, sec.openForms > 0 ? `扫描并准备：${recordTitle(col, active)}` : `添加并准备第 ${recs.indexOf(active) + 1} 条：${recordTitle(col, active)}`),
         );
       } else if (!active && recs.length > 0) {
         card.append(h('div', { class: 'banner banner-ok' }, '档案中的记录都已在页面中。'));
@@ -340,7 +420,7 @@ export function renderSection(sec: SectionInfoMsg): HTMLElement | null {
     card.append(
       sec.openForms > 0
         ? h('p', { class: 'small muted' }, '表单已展开，点击上方“扫描本页”。')
-        : h('button', { class: 'btn', disabled: state.busy, onclick: () => void openForm(sec.key) }, generic ? '点网页上的“编辑”并扫描' : '展开编辑表单并扫描'),
+        : h('button', { class: 'btn', disabled: working(), onclick: () => void openForm(sec.key) }, generic ? '点网页上的“编辑”并扫描' : '展开编辑表单并扫描'),
     );
   }
   for (const fp of plans) card.append(renderFormPlan(fp));
@@ -413,7 +493,7 @@ export function renderDiag(): HTMLElement {
       'button',
       {
         class: 'btn',
-        disabled: state.busy,
+        disabled: working(),
         onclick: async () => {
           try {
             state.busy = true;
@@ -501,6 +581,10 @@ export function renderInto(): void {
   } else {
     app.append(h('div', { class: 'small muted' }, `档案：已核对（${new Date(state.profile.meta.reviewedAt).toLocaleString('zh-CN')}）`));
   }
+  const previousFill = state.lastUndo;
+  if (previousFill?.runIds.length && ![...state.plans.values()].includes(previousFill)) {
+    app.append(h('button', { class: 'btn', disabled: working(), onclick: () => void undoPlan(previousFill) }, '撤销上次填写'));
+  }
   if (state.pageNote) app.append(h('div', { class: 'banner banner-info' }, state.pageNote));
 
   // 扫描
@@ -513,7 +597,7 @@ export function renderInto(): void {
     h(
       'div',
       { class: 'scan-row' },
-      h('button', { class: 'btn btn-primary', id: 'scan', disabled: state.busy || unsupportedPage, onclick: () => void doScan() }, state.busy ? '处理中…' : state.scanned ? '重新扫描本页' : '扫描本页'),
+      h('button', { class: 'btn btn-primary', id: 'scan', disabled: working() || unsupportedPage, onclick: () => void doScan() }, state.busy ? '处理中…' : state.scanned ? '重新扫描本页' : '扫描本页'),
       unsupportedPage ? h('span', { class: 'small muted' }, '请先切换到招聘网站的申请页面') : null,
     ),
   );
@@ -531,7 +615,7 @@ export function renderInto(): void {
             'div',
             { class: 'banner banner-info small', 'data-testid': 'ai-pick-offer' },
             `有 ${reqs.length} 个下拉的选项里找不到档案里的值。`,
-            h('button', { class: 'btn btn-small', style: 'margin-left:6px', disabled: state.busy, onclick: () => void startAiPick(reqs, (picks) => (toast(`大模型挑出 ${applyPicks(reqs, picks)} 项，已标为“中”，请核对`, 'ok', 5000), render())) }, '让大模型从选项里挑'),
+            h('button', { class: 'btn btn-small', style: 'margin-left:6px', disabled: working(), onclick: () => void startAiPick(reqs, (picks) => (toast(`大模型挑出 ${applyPicks(reqs, picks)} 项，已标为“中”，请核对`, 'ok', 5000), render())) }, '让大模型从选项里挑'),
           ),
         );
       }

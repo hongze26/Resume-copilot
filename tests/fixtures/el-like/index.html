@@ -98,7 +98,8 @@
       <!-- 同源内嵌框架（企业招聘系统常见） -->
       <iframe id="same" src="frame.html" title="同源表单"></iframe>
       <!-- 跨域内嵌框架：localhost 与 127.0.0.1 是不同的源 -->
-      <iframe id="cross" src="http://localhost:4173/el-like/frame.html" title="跨域表单"></iframe>
+      <iframe id="cross" title="跨域表单"></iframe>
+      <script>document.getElementById('cross').src = location.origin.replace('127.0.0.1', 'localhost') + '/el-like/frame.html';</script>
     </div>
   </body>
 </html>

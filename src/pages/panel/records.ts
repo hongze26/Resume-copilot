@@ -36,6 +36,17 @@ export function recordOnPage(sectionKey: string, col: RecordCollection, r: Recor
   const texts = state.savedTexts.get(sectionKey) ?? [];
   const keys = state.adapter?.recordKeys?.(col, r) ?? [];
   if (keys.length === 0) return false;
+  if (col === 'education' || col === 'work') {
+    const sameEmployerOrSchool = orderedRecords(col).filter((other) =>
+      other.id !== r.id && keys.every((key) => state.adapter?.recordKeys?.(col, other).some((v) => norm(v) === norm(key))),
+    );
+    if (sameEmployerOrSchool.length) {
+      const detail = col === 'education' ? 'level' : 'title';
+      const label = col === 'education' ? EDU_ZH[String(r.level)] : String(r.title ?? '');
+      if (!label || sameEmployerOrSchool.some((other) => other[detail] === r[detail])) return false;
+      return texts.some((t) => keys.every((k) => norm(t).includes(norm(k))) && norm(t).includes(norm(label)));
+    }
+  }
   if (col === 'certificates') {
     // 网站上的证书名可能是别名（“初级会计职称”），按证书别名比对
     return texts.some((t) => matchCertLeaves([{ category: '', name: t }], certAliases(keys[0])).exact.length > 0 || norm(t).includes(norm(keys[0])));
@@ -57,7 +68,7 @@ export function boundRecord(sectionKey: string): (Record<string, unknown> & { id
   if (active) {
     const r = recs.find((x) => x.id === active);
     // 已保存（本次或页面上已存在）的记录不再绑定
-    if (r && recordStatus(sectionKey, col, r) === 'pending') return r;
+    if (r && (state.selectedRecord.get(sectionKey) === r.id || recordStatus(sectionKey, col, r) === 'pending')) return r;
     state.activeRecord.delete(sectionKey);
   }
   return recs.find((r) => recordStatus(sectionKey, col, r) === 'pending');

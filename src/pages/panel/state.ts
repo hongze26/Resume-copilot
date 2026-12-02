@@ -27,7 +27,8 @@ export interface FormPlan {
   choices: Map<string, Choice>;
   state: 'preview' | 'running' | 'done';
   results?: ExecResult[];
-  autoAdded?: string[];
+  additional?: PlanItem[];
+  remembered?: Map<string, string>;
   runIds: string[];
   progress?: { done: number; total: number; label: string };
   stopped?: string;
@@ -53,9 +54,11 @@ export function initialState() { return {
   error: '',
   sections: [] as SectionInfoMsg[],
   fields: [] as FieldDescriptor[],
+  lastUndo: undefined as FormPlan | undefined,
   plans: new Map<string, FormPlan>(),
   savedTexts: new Map<string, string[]>(),
   activeRecord: new Map<string, string>(), // sectionKey → recordId
+  selectedRecord: new Map<string, string>(),
   doneRecords: new Set<string>(),
   diagReport: '' as string,
   pageNote: '',
@@ -125,10 +128,12 @@ export function resetPageState(note: string) {
   state.pageSections = [];
   state.platform = undefined;
   state.inlinePage = false;
+  state.lastUndo = undefined;
   state.plans.clear();
   state.sections = [];
   state.savedTexts.clear();
   state.activeRecord.clear();
+  state.selectedRecord.clear();
   state.doneRecords.clear();
   state.fields = [];
   state.error = '';

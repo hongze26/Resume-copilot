@@ -245,7 +245,7 @@ function findSingleDate(line: string): { date: string; text: string } | undefine
 
 // ---------------- 词表 ----------------
 
-const SCHOOL_RE = /([A-Za-z一-龥()·]{2,30}?(?:大学|学院|学校|研究生院|研究院|研究所|University|College|Institute(?: of [A-Za-z ]+)?|School(?: of [A-Za-z ]+)?))(?![A-Za-z一-龥])/;
+const SCHOOL_RE = /([A-Za-z一-龥()·]{2,30}?(?:大学|学院|学校|研究生院|研究院|研究所|University|College|Institute(?: of [A-Za-z ]+)?|School(?: of [A-Za-z ]+)?))(?:[（(][^()（）\s]{1,16}[）)])?(?![A-Za-z一-龥])/;
 const COMPANY_RE = /(公司|集团|银行|事务所|研究院|研究所|中心|有限|分行|支行|证券|基金|保险|信托|期货|医院|学校|大学|学院|局|厅|委员会|政府|办公室|工作室|Inc\.?|Ltd\.?|LLC|Co\.?|Corp\.?|Group|Bank|Company)/i;
 const TITLE_RE = /(实习生|实习|助理|经理|工程师|专员|分析师|顾问|主管|总监|会计|审计|研究员|开发|设计师|运营|产品|销售|代表|岗|员|师|生|Intern|Assistant|Analyst|Engineer|Manager|Associate|Consultant|Developer|Designer)/i;
 const ROLE_RE = /(负责人|组长|队长|主持人|核心成员|成员|参与者|参与人|主要完成人|技术负责人|项目经理|Leader|Member|Owner|PI)/i;
@@ -679,7 +679,7 @@ function parseHeader(lines: string[], c: Collector, consumed: Set<string>) {
     for (const p of pairs) used = addKv(c, p.key, p.value, line) || used;
     // 顶部横幅里的“湖南大学 · 会计学 · 本科”：没有标签也能看出是教育信息
     if (!pairs.length && !c.edu.has('edu.school') && line.length <= 60) {
-      const school = SCHOOL_RE.exec(line)?.[1];
+      const school = SCHOOL_RE.exec(line)?.[0];
       const level = levelOf(line);
       if (school && level && !/(公司|集团|银行|实习|工作|任职)/.test(line)) {
         c.edu.set('edu.school', { value: school, source: line });
@@ -788,13 +788,6 @@ function levelOf(s: string): EducationLevel | undefined {
 const EN_SCHOOL_RE = /((?:The )?University of [A-Z][A-Za-z]+(?: [A-Z][A-Za-z]+){0,3}|[A-Z][A-Za-z]+(?: [A-Z][A-Za-z]+){0,3} (?:University|College|Institute of Technology))/;
 const LEVEL_STRIP = /(硕士研究生|博士研究生|本科生|本科|硕士|博士|研究生|学士学位|学士|学位|专科|大专|在读|非全日制|全日制|统招)/g;
 
-/** 学校与学院连写时拆开：“北京大学光华管理学院” → 北京大学 + 光华管理学院。 */
-function splitSchool(raw: string): { school: string; college?: string } {
-  const s = raw.replace(/^(本科|硕士|博士|专科|研究生|大专)/, '');
-  const m = /^(.+?(?:大学|学校))(.{2,}?(?:学院|系))$/.exec(s);
-  return m ? { school: m[1], college: m[2] } : { school: s };
-}
-
 /** 常见境外（含港澳台）院校的中文名。只用于推断“境外院校”，不确定时不推断。 */
 const NON_MAINLAND_RE = /^(新加坡|香港|澳门|台湾|南洋理工|曼彻斯特|伦敦|帝国理工|爱丁堡|格拉斯哥|伯明翰|利兹|谢菲尔德|诺丁汉|布里斯托|华威|杜伦|约克大学|悉尼|墨尔本|新南威尔士|昆士兰|莫纳什|多伦多|麦吉尔|英属哥伦比亚|哥伦比亚大学|纽约大学|南加州|加州大学|宾夕法尼亚|东京|京都|早稻田|庆应|首尔|延世|高丽|牛津|剑桥)/;
 
@@ -805,11 +798,13 @@ function parseEducation(e: Entry): ParsedRecord {
   if (e.range.start) rec.start = e.range.start;
   else notes.push('入学时间未识别');
   if (e.range.end) rec.end = e.range.end;
-  const rawSchool = SCHOOL_RE.exec(e.head)?.[1] ?? EN_SCHOOL_RE.exec(e.head)?.[1] ?? SCHOOL_RE.exec(all)?.[1] ?? EN_SCHOOL_RE.exec(all)?.[1];
-  const sp = rawSchool ? splitSchool(rawSchool) : undefined;
-  const school = sp?.school;
-  if (school) rec.school = school;
-  else notes.push('没有识别到学校名称');
+  const rawSchool = SCHOOL_RE.exec(e.head)?.[0] ?? EN_SCHOOL_RE.exec(e.head)?.[1] ?? SCHOOL_RE.exec(all)?.[0] ?? EN_SCHOOL_RE.exec(all)?.[1];
+  const school = rawSchool?.replace(/^(本科|硕士|博士|专科|研究生|大专)/, '');
+  if (school) {
+    const original = e.raw.map(orig).find((line) => toHalfWidth(line).includes(school));
+    const index = original ? toHalfWidth(original).indexOf(school) : -1;
+    rec.school = original && index >= 0 ? original.slice(index, index + school.length) : school;
+  } else notes.push('没有识别到学校名称');
   const level = levelOf(e.head) ?? levelOf(all);
   if (level) {
     rec.level = level;
@@ -817,7 +812,7 @@ function parseEducation(e: Entry): ParsedRecord {
   } else notes.push('学历未识别，请选择');
   // 学院
   let headRest = rawSchool ? e.head.replace(rawSchool, ' ') : e.head;
-  const college = sp?.college ?? /([一-龥]{1,20}(学院|系))(?![一-龥])/.exec(headRest)?.[1];
+  const college = /([一-龥]{1,20}(学院|系))(?![一-龥])/.exec(headRest)?.[1];
   if (college && college !== school) {
     rec.college = college;
     headRest = headRest.replace(college, ' ');
@@ -855,7 +850,7 @@ function parseEducation(e: Entry): ParsedRecord {
   else if (/全日制/.test(all)) rec.studyMode = 'full-time';
   if (/统招/.test(all) && !/非统招/.test(all)) rec.admissionType = 'unified';
   else if (/非统招/.test(all)) rec.admissionType = 'non-unified';
-  else if (school && NON_MAINLAND_RE.test(school)) {
+  else if (school && !/[（(]/.test(school) && NON_MAINLAND_RE.test(school)) {
     rec.admissionType = 'non-mainland';
     notes.push('按学校名称推断为境外院校，请核对');
   }

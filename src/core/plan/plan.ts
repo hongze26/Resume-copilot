@@ -143,7 +143,7 @@ interface ValueOutcome {
   candidates?: Candidate[];
   skipReason?: SkipReason;
   reasons: string[];
-  needsDetail?: 'day';
+  needsDetail?: PlanItem['needsDetail'];
   longtext?: boolean;
   derived?: boolean;
 }
@@ -325,6 +325,18 @@ function rankOutcome(f: FieldDescriptor, raw: string, options?: string[]): Value
 function valueFor(rule: PathRule, raw: unknown, f: FieldDescriptor, fr: FieldRule | undefined, ctx: PlanContext, record?: Record<string, unknown>): ValueOutcome {
   const options = f.options ?? fr?.knownOptions;
   const partial = f.options ? !!f.optionsPartial : !!fr?.optionsPartial || !fr?.knownOptions;
+  if ((rule.key === 'education.school' || rule.key === 'education.major') && isChoice(f.kind)) {
+    const name = String(raw);
+    if (f.kind === 'remote-select') {
+      return { level: 'high', value: { t: 'remote-option', query: name, accept: [name] }, display: name, reasons: ['搜索完整名称，选择唯一同名候选'] };
+    }
+    const outcome = enumOutcome(f, [name], name, rule.sensitivity, options, partial);
+    if (outcome.level === 'medium') {
+      outcome.needsDetail = 'option';
+      outcome.reasons = ['网页选项与档案名称不完全一致，请选择后再填写'];
+    }
+    return outcome;
+  }
   switch (rule.valueType) {
     case 'manual':
       return { level: 'skip', skipReason: 'manual', reasons: [fr?.manual ?? rule.manualNote ?? '需要本人完成'] };
@@ -415,14 +427,8 @@ function valueFor(rule: PathRule, raw: unknown, f: FieldDescriptor, fr: FieldRul
         reasons: [`搜索“${last}”，只选择路径以“${segs.join('/')}”结尾且唯一的一项`],
       };
     }
-    case 'school': {
-      const school = String(raw);
-      if (f.kind === 'remote-select') {
-        return { level: 'high', value: { t: 'remote-option', query: school, accept: [school] }, display: school, reasons: ['输入完整校名，在弹出的候选里点名字一样的那个'] };
-      }
-      if (isChoice(f.kind)) return enumOutcome(f, [school], school, rule.sensitivity, options, partial);
-      return { level: 'high', value: { t: 'text', text: school }, display: school, reasons: [] };
-    }
+    case 'school':
+      return { level: 'high', value: { t: 'text', text: String(raw) }, display: String(raw), reasons: [] };
     case 'certificate':
       return certificateOutcome(f, String(raw), record);
     case 'regions': {
