@@ -49,13 +49,27 @@
     grid-template-columns: 1fr;
   }
 }
-.source {
+.sidebar {
   position: sticky;
   top: 70px;
   max-height: calc(100vh - 90px);
+  display: grid;
+  gap: 14px;
+  overflow-y: auto;
+}
+@media (max-width: 900px) {
+  .sidebar {
+    position: static;
+    max-height: none;
+    overflow: visible;
+  }
+}
+.custom-fields .grid {
+  grid-template-columns: minmax(0, 1fr);
+}
+.source {
   display: flex;
   flex-direction: column;
-  overflow-y: auto;
 }
 .source h2,
 .sec h2 {
@@ -69,6 +83,7 @@
 }
 .source-tools input {
   flex: 1;
+  min-width: 0;
   border: 1px solid var(--line);
   border-radius: 8px;
   padding: 4px 8px;

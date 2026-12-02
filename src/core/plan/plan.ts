@@ -9,6 +9,7 @@ import { coreLabel, norm } from '../normalize/text';
 import { bestMatch, levelFromScore, type MatchEvidence } from '../matcher/score';
 import { guessCollection, RULES_BY_KEY, type PathRule } from '../matcher/semantic';
 import type { CustomField, EducationRecord, Profile, RecordCollection, Region, Sensitivity } from '../profile/types';
+import { maskIdNumber } from '../profile/mask';
 import type { Candidate, FieldDescriptor, FillValue, Level, PlanItem, SkipReason } from './types';
 
 export interface PlanContext {
@@ -455,6 +456,50 @@ function valueFor(rule: PathRule, raw: unknown, f: FieldDescriptor, fr: FieldRul
   }
 }
 
+/** 档案值 → 给本人复制用的纯文字。拿不准怎么写（多段长文本、对象）时不给。 */
+function plainText(rule: PathRule, raw: unknown): string | undefined {
+  const dateText = (s: unknown) => {
+    const d = typeof s === 'string' ? parseDate(s) : null;
+    return d ? (d === 'present' ? '至今' : formatDate(d)) : undefined;
+  };
+  const regionText = (r: unknown) => (r && typeof r === 'object' && 'province' in r ? displayRegion(r as Region).replace(/ \/ /g, '') : undefined);
+  switch (rule.valueType) {
+    case 'date':
+    case 'date-or-present':
+      return dateText(raw) ?? String(raw);
+    case 'period': {
+      const v = raw as { start?: string; end?: string };
+      const s = dateText(v.start);
+      return s ? `${s} – ${dateText(v.end) ?? ''}`.trim() : undefined;
+    }
+    case 'region':
+    case 'derived-highest-region':
+      return regionText(raw);
+    case 'regions': {
+      const list = (Array.isArray(raw) ? raw : [raw]).map(regionText).filter(Boolean);
+      return list.length ? list.join('、') : undefined;
+    }
+    case 'enum':
+    case 'derived-highest-level':
+      return displayFor(rule.dict, String(raw));
+    case 'years':
+      return `${Number(raw)}年`;
+    case 'longtext':
+      return Array.isArray(raw) ? (raw.length === 1 ? String(raw[0]) : undefined) : String(raw);
+    case 'has-level':
+      return undefined;
+    default:
+      return typeof raw === 'string' || typeof raw === 'number' ? String(raw) : undefined;
+  }
+}
+
+function copyFor(rule: PathRule, raw: unknown): Pick<PlanItem, 'copyText' | 'copyLabel'> {
+  if (isBlank(raw)) return {};
+  const text = plainText(rule, raw)?.trim();
+  if (!text) return {};
+  return rule.key === 'basic.idNumber' ? { copyText: text, copyLabel: maskIdNumber(text) } : { copyText: text };
+}
+
 /** 表单里出现这类标签，说明这一组填的是另一个人（亲属、联系人）的信息。 */
 const OTHER_PERSON = /与本人(的)?关系|亲属关系|成员关系|称谓/;
 
@@ -471,17 +516,42 @@ export function buildPlan(fields: FieldDescriptor[], ctx: PlanContext): PlanItem
   const customRules: PathRule[] = (ctx.profile.custom ?? []).map((c) => customRule(c, 'high'));
   const formKey = (f: FieldDescriptor) => `${f.sectionKey ?? f.section}|${f.formIndex}`;
   const otherPersonForms = new Set(fields.filter((f) => OTHER_PERSON.test(norm(f.label))).map(formKey));
+  const recordsOf = (scope: string): Array<Record<string, unknown> & { id: string }> => {
+    if (!recordsCache.has(scope)) {
+      const arr = ((ctx.profile as unknown as Record<string, Record<string, unknown>[] | undefined>)[scope] ?? []) as Array<Record<string, unknown> & { id: string }>;
+      recordsCache.set(scope, ctx.adapter?.orderRecords ? ctx.adapter.orderRecords(scope as RecordCollection, arr) : arr);
+    }
+    return recordsCache.get(scope) as Array<Record<string, unknown> & { id: string }>;
+  };
+  /** 要本人完成的栏目：按字段名找出档案里的值给本人复制（只用把握不低的对应；亲属表单不给本人的值）。 */
+  const copyHint = (f: FieldDescriptor, fr: FieldRule | undefined, scope: PathRule['scope']): Pick<PlanItem, 'copyText' | 'copyLabel'> => {
+    let rule: PathRule | undefined;
+    if (fr?.path?.startsWith('custom.')) {
+      const c = adapterCustomField(fr.path, f, ctx.profile);
+      rule = c ? customRule(c, c.sensitivity ?? 'medium') : undefined;
+    } else if (fr?.path && RULES_BY_KEY[fr.path]) {
+      rule = RULES_BY_KEY[fr.path];
+    } else {
+      const ev = bestMatch(f, scope, scope === 'single' ? customRules : []).evidence;
+      rule = ev && levelFromScore(ev.score) !== 'low' ? ev.rule : undefined;
+    }
+    if (!rule) return {};
+    if (scope === 'single' && otherPersonForms.has(formKey(f)) && !rule.sections?.some((s) => norm(f.section).includes(norm(s)))) return {};
+    const record = ctx.record ?? (scope !== 'single' ? recordsOf(scope)[f.formIndex] : undefined);
+    const raw = rule.key.startsWith('custom.') ? ctx.profile.custom?.find((c) => `custom.${c.id}` === rule!.key)?.value : profileValue(rule, ctx, record);
+    return copyFor(rule, raw);
+  };
 
   fields.forEach((f, i) => {
     if (!f.visible) return;
     const base = emptyItem(f, i);
-    // 扫描时已经认定需要本人完成的控件（日历、地区面板、上传、声明）
-    if (f.manualNote) {
-      items.push({ ...base, level: 'skip', skipReason: 'manual', reasons: [f.manualNote] });
-      return;
-    }
     const fr = adapterRuleFor(f, ctx.adapter);
     const scope = scopeFor(f, ctx);
+    // 扫描时已经认定需要本人完成的控件（日历、地区面板、上传、声明）
+    if (f.manualNote) {
+      items.push({ ...base, level: 'skip', skipReason: 'manual', reasons: [f.manualNote], ...copyHint(f, fr, scope) });
+      return;
+    }
 
     // 适配器声明的锁定 / 手动字段
     if (fr?.locked || (f.disabled && !fr?.path)) {
@@ -489,7 +559,7 @@ export function buildPlan(fields: FieldDescriptor[], ctx: PlanContext): PlanItem
       return;
     }
     if (fr?.manual) {
-      items.push({ ...base, level: 'skip', skipReason: 'manual', reasons: [fr.manual] });
+      items.push({ ...base, level: 'skip', skipReason: 'manual', reasons: [fr.manual], ...copyHint(f, fr, scope) });
       return;
     }
 
@@ -560,13 +630,7 @@ export function buildPlan(fields: FieldDescriptor[], ctx: PlanContext): PlanItem
 
     // 绑定记录
     let record = ctx.record ?? fallbackRecord;
-    if (!record && scope !== 'single') {
-      if (!recordsCache.has(scope)) {
-        const arr = ((ctx.profile as unknown as Record<string, Record<string, unknown>[] | undefined>)[scope] ?? []) as Array<Record<string, unknown> & { id: string }>;
-        recordsCache.set(scope, ctx.adapter?.orderRecords ? ctx.adapter.orderRecords(scope as RecordCollection, arr) : arr);
-      }
-      record = recordsCache.get(scope)![f.formIndex] as (Record<string, unknown> & { id: string }) | undefined;
-    }
+    if (!record && scope !== 'single') record = recordsOf(scope)[f.formIndex];
 
     // 自定义字段
     let raw: unknown;
@@ -587,14 +651,15 @@ export function buildPlan(fields: FieldDescriptor[], ctx: PlanContext): PlanItem
       items.push({ ...base, path, recordId: record?.id, level: 'skip', skipReason: 'no-profile-value', sensitivity: rule.sensitivity, reasons: [...reasons, scope !== 'single' && !record ? '档案里没有对应的这一条经历' : '档案里没填这一项，可以去档案管理补上'] });
       return;
     }
+    const copy = copyFor(rule, raw);
     if (!f.isEmpty && !ctx.allowOverwrite && rule.valueType !== 'manual') {
-      items.push({ ...base, path, recordId: record?.id, level: 'skip', skipReason: 'has-value', sensitivity: rule.sensitivity, reasons: [...reasons, '网页上这一栏已经有内容，不覆盖'] });
+      items.push({ ...base, path, recordId: record?.id, level: 'skip', skipReason: 'has-value', sensitivity: rule.sensitivity, reasons: [...reasons, '网页上这一栏已经有内容，不覆盖'], ...copy });
       return;
     }
 
     // 只读的文字框通常是点开后要自己选的控件（地区、日历…），直接写入会失败
     if (fd.kind === 'text' && f.readonly && rule.valueType !== 'manual') {
-      items.push({ ...base, path, recordId: record?.id, level: 'skip', skipReason: 'not-supported', sensitivity: rule.sensitivity, reasons: [...reasons, '这一栏不能直接输入，要点开后自己选'] });
+      items.push({ ...base, path, recordId: record?.id, level: 'skip', skipReason: 'not-supported', sensitivity: rule.sensitivity, reasons: [...reasons, '这一栏不能直接输入，要点开后自己选'], ...copy });
       return;
     }
     const vo = valueFor(rule, raw, fd, fr, ctx, record);
@@ -608,7 +673,7 @@ export function buildPlan(fields: FieldDescriptor[], ctx: PlanContext): PlanItem
     }
     if (rule.sensitivity === 'high' && level === 'medium') {
       level = 'skip';
-      items.push({ ...base, path, level, skipReason: 'sensitive-ambiguous', sensitivity: 'high', reasons: [...reasons, ...vo.reasons, '高敏感字段只在完全确定时填写'] });
+      items.push({ ...base, path, level, skipReason: 'sensitive-ambiguous', sensitivity: 'high', reasons: [...reasons, ...vo.reasons, '高敏感字段只在完全确定时填写'], ...copy });
       return;
     }
     items.push({
@@ -628,6 +693,7 @@ export function buildPlan(fields: FieldDescriptor[], ctx: PlanContext): PlanItem
       dependency,
       score,
       reasons: [...reasons, ...vo.reasons],
+      ...copy,
     });
   });
 
@@ -639,6 +705,37 @@ export function summarize(items: PlanItem[]): Record<Level, number> {
   const s: Record<Level, number> = { high: 0, medium: 0, low: 0, skip: 0 };
   for (const it of items) s[it.level]++;
   return s;
+}
+
+/** 不需要本人做什么的跳过项：网站锁定、网页上已有内容、同一项的第二个输入框。 */
+const QUIET_SKIPS: ReadonlySet<SkipReason> = new Set<SkipReason>(['locked', 'has-value', 'duplicate']);
+
+export interface ReviewGroups {
+  /** “中”：填写前请核对 */
+  review: PlanItem[];
+  /** “高”：确定，默认勾选 */
+  sure: PlanItem[];
+  /** 工具不填、需要本人在网页上处理的 */
+  todo: PlanItem[];
+  /** 不用处理的 */
+  quiet: PlanItem[];
+}
+
+/** 跳过、但不需要本人做什么（网站锁定、网页已有内容、重复）。 */
+export function isQuietSkip(it: PlanItem): boolean {
+  return it.level === 'skip' && !!it.skipReason && QUIET_SKIPS.has(it.skipReason);
+}
+
+/** 预览分组：把注意力放在要核对和要自己填的栏目上。每组内保持原来的顺序。 */
+export function groupForReview(items: PlanItem[]): ReviewGroups {
+  const g: ReviewGroups = { review: [], sure: [], todo: [], quiet: [] };
+  for (const it of items) {
+    if (it.level === 'high') g.sure.push(it);
+    else if (it.level === 'medium') g.review.push(it);
+    else if (isQuietSkip(it)) g.quiet.push(it);
+    else g.todo.push(it);
+  }
+  return g;
 }
 
 export { formatDate };

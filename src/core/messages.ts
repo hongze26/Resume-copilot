@@ -28,10 +28,10 @@ export type Request =
   | { type: 'rc/sections'; version: 1; adapterId: string }
   | { type: 'rc/saved-records'; version: 1; adapterId: string; sectionKey: string }
   | { type: 'rc/open-form'; version: 1; adapterId: string; sectionKey: string }
-  | { type: 'rc/highlight'; version: 1; marks: Array<{ key: string; state: 'high' | 'medium' | 'low' | 'skip' | 'none'; note?: string }> }
-  | { type: 'rc/clear-highlight'; version: 1 }
   | { type: 'rc/diagnose'; version: 1; adapterId: string }
   | { type: 'rc/scroll-to'; version: 1; adapterId: string; sectionKey: string }
+  /** 把网页滚到某个已扫描的字段并闪一下框，方便本人找到它 */
+  | { type: 'rc/locate'; version: 1; adapterId: string; fieldKey: string }
   | { type: 'rc/read-form'; version: 1; adapterId: string; sectionKey: string; keys: string[] };
 
 export type Response =
@@ -57,9 +57,9 @@ export type Response =
   | { ok: true; type: 'rc/sections'; sections: SectionInfoMsg[] }
   | { ok: true; type: 'rc/saved-records'; texts: string[] }
   | { ok: true; type: 'rc/open-form'; status: 'opened' | 'already-open' | 'unsaved-form' | 'no-button' | 'timeout' }
-  | { ok: true; type: 'rc/highlight' }
   | { ok: true; type: 'rc/diagnose'; report: unknown }
   | { ok: true; type: 'rc/scroll-to' }
+  | { ok: true; type: 'rc/locate'; found: boolean }
   | { ok: true; type: 'rc/read-form'; values: FieldValueMsg[] }
   | { ok: false; error: string };
 
@@ -93,10 +93,9 @@ const REQUEST_TYPES = new Set([
   'rc/sections',
   'rc/saved-records',
   'rc/open-form',
-  'rc/highlight',
-  'rc/clear-highlight',
   'rc/diagnose',
   'rc/scroll-to',
+  'rc/locate',
   'rc/read-form',
 ]);
 
@@ -117,14 +116,14 @@ export function isRequest(m: unknown): m is Request {
     case 'rc/open-form':
     case 'rc/scroll-to':
       return isStr(r.adapterId) && isStr(r.sectionKey);
+    case 'rc/locate':
+      return isStr(r.adapterId) && isStr(r.fieldKey);
     case 'rc/read-form':
       return isStr(r.adapterId) && isStr(r.sectionKey) && isArr(r.keys) && r.keys.every(isStr);
     case 'rc/probe':
       return isArr(r.keys) && r.keys.every(isStr);
     case 'rc/exec':
       return isStr(r.runId) && isArr(r.items) && r.items.every((i) => i && typeof i === 'object' && isStr((i as ExecItem).fieldKey) && typeof (i as ExecItem).value === 'object');
-    case 'rc/highlight':
-      return isArr(r.marks);
     default:
       return true;
   }

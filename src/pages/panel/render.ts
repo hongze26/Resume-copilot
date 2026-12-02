@@ -5,12 +5,12 @@ import { deleteAdapter, editFieldMapping, openReview, renameAdapter, startGenera
 import type { FieldDescriptor } from '../../core/plan/types';
 import { MSG_VERSION, type Response, type SectionInfoMsg } from '../../core/messages';
 import { displayDate, parseDate, type DateParts } from '../../core/normalize/date';
-import { summarize } from '../../core/plan/plan';
-import { SKIP_REASON_ZH, type FillValue, type Level, type PlanItem } from '../../core/plan/types';
+import { groupForReview, isQuietSkip, summarize } from '../../core/plan/plan';
+import { SKIP_REASON_ZH, type ExecResult, type FillValue, type Level, type PlanItem } from '../../core/plan/types';
 import type { RecordCollection } from '../../core/profile/types';
 import { validateProfile } from '../../core/profile/validate';
 import { saveSettings } from '../shared/storage';
-import { clear, downloadText, h, toast } from '../shared/ui';
+import { clear, copyToClipboard, downloadText, h, toast } from '../shared/ui';
 import { LEVEL_ZH, COLLECTION_ZH } from './labels';
 import { state, customDefs, setCustomDefs, adapterOverride, pickAdapter, isCustom, currentDef, isGenericFlow, inlineGroups, domId, applySections, working, resetPageState, type Choice, type FormPlan } from './state';
 import { pickCandidates } from '../../core/ai-pick';
@@ -18,7 +18,7 @@ import { startAiPick } from './ai-pick-ui';
 import { app, withAnchor } from './scroll';
 import { send, ensureContent } from './bridge';
 import { sectionCollection, orderedRecords, recordTitle, recordStatus, boundRecord } from './records';
-import { doScan, planFor, probeAndMerge, highlight, executePlan, fillAdditional, undoPlan, retryWithCandidate, openForm, applyPicks } from './flow';
+import { doScan, planFor, probeAndMerge, executePlan, fillAdditional, undoPlan, retryWithCandidate, openForm, applyPicks } from './flow';
 import { restoreOptions, schoolOption } from './option-memory';
 import { requestTabAccess, resumePendingActivation } from './tabs';
 
@@ -114,13 +114,44 @@ async function adjustField(fp: FormPlan, field: FieldDescriptor): Promise<void> 
       if (!current()) return;
       state.plans.set(old.id, next);
     }
-    await highlight([...state.plans.values()].flatMap((p) => p.items));
   } catch (e) {
     toast(e instanceof Error ? e.message : String(e), 'error');
   } finally {
     owner.busy = false;
     render();
   }
+}
+
+/** 让网页滚到这一栏并闪一下框。 */
+function locateField(fieldKey: string): void {
+  send<Extract<Response, { type: 'rc/locate' }>>({ type: 'rc/locate', version: MSG_VERSION, adapterId: domId(), fieldKey })
+    .then((r) => {
+      if (!r.found) toast('网页上找不到这一栏了（可能已刷新或收起），请点“重新扫描”后再定位', 'warn', 5000);
+    })
+    .catch((e: unknown) => toast(e instanceof Error ? e.message : String(e), 'error'));
+}
+
+const shortText = (s: string, n = 60) => (s.length > n ? s.slice(0, n) + '…' : s);
+
+/** 本人要在网页上处理的栏目：显示档案里的值，给“复制”“定位”。 */
+function fieldTools(it: PlanItem, opts: { copy: boolean; locate: boolean }, copyText = it.copyText): HTMLElement | null {
+  const parts: HTMLElement[] = [];
+  if (opts.copy && copyText) {
+    const shown = copyText === it.copyText && it.copyLabel ? it.copyLabel : copyText;
+    parts.push(
+      h('span', { class: 'copy-value' }, `档案：${shortText(shown)}`),
+      h('button', {
+        class: 'btn btn-small',
+        'aria-label': `复制“${it.label}”的档案值`,
+        onclick: async () => {
+          const ok = await copyToClipboard(copyText);
+          toast(ok ? `已复制“${it.label}”，到网页上粘贴或对照着选` : '复制没成功，请对照上面的文字手动填写', ok ? 'ok' : 'error');
+        },
+      }, '复制'),
+    );
+  }
+  if (opts.locate) parts.push(h('button', { class: 'btn btn-small', 'aria-label': `在网页上定位“${it.label}”`, onclick: () => locateField(it.fieldKey) }, '定位'));
+  return parts.length ? h('div', { class: 'field-tools' }, ...parts) : null;
 }
 
 export function renderRow(fp: FormPlan | null, it: PlanItem, canExec: boolean, rerender: () => void): HTMLElement {
@@ -157,6 +188,8 @@ export function renderRow(fp: FormPlan | null, it: PlanItem, canExec: boolean, r
   } else {
     valueEl = h('div', { class: 'row-value muted small' }, it.skipReason ? SKIP_REASON_ZH[it.skipReason] : '未识别');
   }
+  // 要自己填的栏目：档案值 + 复制 + 定位；“中”的栏目：定位（填完到网页上核对）
+  const tools = fp && it.level !== 'high' && !isQuietSkip(it) ? fieldTools(it, { copy: it.level !== 'medium', locate: true }) : null;
 
   const memoryKey = fp?.remembered?.get(it.fieldKey);
   if (memoryKey && actionable) valueEl.append(h('button', { class: 'btn btn-small', disabled: working(), onclick: async () => {
@@ -178,6 +211,7 @@ export function renderRow(fp: FormPlan | null, it: PlanItem, canExec: boolean, r
     h('div', { class: 'row-label' }, it.label || '（无标签）'),
     badge(it.level),
     valueEl,
+    tools,
     it.reasons.length
       ? h('details', {}, h('summary', {}, '依据'), h('ul', { class: 'reasons' }, ...it.reasons.map((r) => h('li', {}, r))), it.level !== 'low' ? adjust : null)
       : null,
@@ -207,10 +241,15 @@ export function renderResults(fp: FormPlan): HTMLElement {
     extra.append(fill);
     wrap.append(extra);
   }
-  const list = h('ul', { class: 'results' });
-  for (const r of res) {
+  const resultItem = (r: ExecResult) => {
     const why = r.reason ? SKIP_REASON_ZH[r.reason] : '';
     const li = h('li', { class: `result result-${r.status}` }, h('span', {}, r.label, r.status !== 'ok' ? ` — ${why}${r.detail ? `：${r.detail}` : ''}` : r.detail ? `（${r.detail}）` : ''));
+    const item = fp.items.find((it) => it.fieldKey === r.fieldKey);
+    if (r.status !== 'ok' && item && r.reason !== 'has-value') {
+      const chosen = fp.choices.get(r.fieldKey)?.value;
+      const tools = fieldTools(item, { copy: true, locate: true }, item.copyText ?? (chosen ? valueDisplay(chosen) : undefined));
+      if (tools) li.append(tools);
+    }
     if (r.status === 'failed' && r.candidates && r.candidates.length && state.adapter?.allowExecute) {
       const item = fp.items.find((it) => it.fieldKey === r.fieldKey);
       const remember = h('input', { type: 'checkbox' });
@@ -226,9 +265,15 @@ export function renderResults(fp: FormPlan): HTMLElement {
         ),
       );
     }
-    list.append(li);
-  }
-  wrap.append(list);
+    return li;
+  };
+  // 没填上的放前面、展开；填上的收起成一行，点开可看
+  const results = h('div', { class: 'results' });
+  const problems = res.filter((r) => r.status !== 'ok');
+  if (problems.length) results.append(h('ul', { class: 'result-list' }, ...problems.map(resultItem)));
+  const oks = res.filter((r) => r.status === 'ok');
+  if (oks.length) results.append(foldGroup(fp, 'ok-results', `已填写的 ${oks.length} 项`, h('ul', { class: 'result-list' }, ...oks.map(resultItem))));
+  wrap.append(results);
   const col = sectionCollection(fp.sectionKey);
   const save = state.sections.find((s) => s.key === fp.sectionKey)?.saveLabel || '保存';
   const missed = res.length - ok;
@@ -250,30 +295,43 @@ export function renderResults(fp: FormPlan): HTMLElement {
   return wrap;
 }
 
+/** 默认收起的一组；本人点开后，整体重绘时保持展开。 */
+function foldGroup(fp: FormPlan, key: string, title: Node | string, body: HTMLElement): HTMLDetailsElement {
+  const open = (fp.openGroups ??= new Set());
+  const det = h('details', { class: `fold fold-${key}`, 'data-group': key }, h('summary', {}, title), body) as HTMLDetailsElement;
+  det.open = open.has(key);
+  det.addEventListener('toggle', () => (det.open ? open.add(key) : open.delete(key)));
+  return det;
+}
+
 export function renderFormPlan(fp: FormPlan): HTMLElement {
   const box = h('div', { class: 'form-plan', 'data-plan': fp.id });
   const rerender = () => {
     const fresh = renderFormPlan(fp);
     box.replaceWith(fresh);
   };
-  const s = summarize(fp.items);
-  box.append(
-    h(
-      'div',
-      { class: 'summary-line' },
-      h('span', { class: 'badge badge-high' }, `高 ${s.high}`),
-      h('span', { class: 'badge badge-medium' }, `中 ${s.medium}`),
-      h('span', { class: 'badge badge-low' }, `低 ${s.low}`),
-      h('span', { class: 'badge badge-skip' }, `跳过 ${s.skip}`),
-    ),
-  );
   if (fp.items.length === 0) {
     box.append(h('p', { class: 'muted small' }, '这份表单里没有可处理的字段。'));
     return box;
   }
-  const rows = h('div', { class: 'rows' });
-  for (const it of fp.items) rows.append(renderRow(fp, it, !!state.adapter?.allowExecute, rerender));
-  box.append(rows);
+  // 分组：要核对的、要自己填的展开；确定的、不用处理的收起成一行（点开可看、可取消勾选）
+  const g = groupForReview(fp.items);
+  const rowsOf = (items: PlanItem[]) => h('div', { class: 'rows' }, ...items.map((it) => renderRow(fp, it, !!state.adapter?.allowExecute, rerender)));
+  const title = (level: Level | undefined, text: string) => h('span', { class: 'group-title' }, level ? badge(level) : null, level ? ' ' : null, text);
+  if (g.review.length) {
+    box.append(h('div', { class: 'row-group', 'data-group': 'review' }, h('div', { class: 'group-head' }, title('medium', `请核对 ${g.review.length} 项：大致对得上，已先选好`)), rowsOf(g.review)));
+  }
+  if (g.sure.length) {
+    const unchecked = fp.state === 'preview' ? g.sure.filter((it) => fp.choices.get(it.fieldKey)?.checked === false).length : 0;
+    const note = fp.state !== 'preview' ? '' : unchecked ? `，其中 ${unchecked} 项已取消勾选` : '，默认勾选';
+    box.append(foldGroup(fp, 'sure', title('high', `已确定 ${g.sure.length} 项${note}（点开查看）`), rowsOf(g.sure)));
+  }
+  if (g.todo.length) {
+    box.append(h('div', { class: 'row-group', 'data-group': 'todo' }, h('div', { class: 'group-head' }, title(undefined, `工具不填，需要你在网页上处理 ${g.todo.length} 项`)), rowsOf(g.todo)));
+  }
+  if (g.quiet.length) {
+    box.append(foldGroup(fp, 'quiet', title(undefined, `不用处理 ${g.quiet.length} 项（网站锁定、网页上已有内容等）`), rowsOf(g.quiet)));
+  }
   if (fp.state === 'preview') {
     const n = [...fp.choices.values()].filter((c) => c.checked && c.value).length;
     box.append(
@@ -427,6 +485,19 @@ export function renderSection(sec: SectionInfoMsg): HTMLElement | null {
   return card;
 }
 
+/** 本人点开过的注意事项（重绘时保持展开） */
+const notesOpen = new Set<string>();
+
+/** 注意事项：第一条直接显示，其余收起成“还有 N 条注意事项”。 */
+function notesBlock(id: string, notes: string[]): HTMLElement {
+  const first = h('ul', { class: 'notes' }, h('li', {}, notes[0]));
+  if (notes.length === 1) return first;
+  const more = h('details', { class: 'notes-more' }, h('summary', {}, `还有 ${notes.length - 1} 条注意事项`), h('ul', { class: 'notes' }, ...notes.slice(1).map((n) => h('li', {}, n)))) as HTMLDetailsElement;
+  more.open = notesOpen.has(id);
+  more.addEventListener('toggle', () => (more.open ? notesOpen.add(id) : notesOpen.delete(id)));
+  return h('div', { class: 'notes-block' }, first, more);
+}
+
 /** 通用页面的说明卡：识别方式、页面上的区块、跨域框架提示和置信度汇总。 */
 export function renderGenericHeader(): HTMLElement {
   const card = h('section', { class: 'card', 'data-testid': 'generic-result', 'data-anchor': 'generic' });
@@ -442,7 +513,7 @@ export function renderGenericHeader(): HTMLElement {
     ),
   );
   if (state.platform?.notes.length) {
-    card.append(h('div', { class: 'banner banner-info small', 'data-testid': 'platform-note' }, `识别到 ${state.platform.name} 的表单：`, h('ul', { class: 'notes' }, ...state.platform.notes.map((n) => h('li', {}, n)))));
+    card.append(h('div', { class: 'banner banner-info small', 'data-testid': 'platform-note' }, `识别到 ${state.platform.name} 的表单：`, notesBlock(`platform:${state.platform.name}`, state.platform.notes)));
   }
   if (state.pageSections.length) {
     card.append(h('div', { class: 'small', 'data-testid': 'page-sections' }, `页面上识别到的简历区块：${state.pageSections.join('、')}`));
@@ -556,7 +627,7 @@ export function renderInto(): void {
         h('div', { style: 'margin-top:6px' }, h('button', { class: 'btn btn-small btn-primary', onclick: () => void requestTabAccess() }, '允许读取当前网页地址')),
       ),
     );
-  } else if (a?.notes.length) site.append(h('ul', { class: 'notes' }, ...a.notes.map((n) => h('li', {}, n))));
+  } else if (a?.notes.length) site.append(notesBlock(`site:${a.id}`, a.notes));
   app.append(site);
 
   // 档案状态

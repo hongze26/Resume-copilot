@@ -69,6 +69,27 @@ export function confirmDialog(title: string, body: string, okText = '确定', da
   });
 }
 
+/** 复制到剪贴板（用户点击时调用）。剪贴板接口不可用时退回到选中文字复制。 */
+export async function copyToClipboard(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const ta = h('textarea', { 'aria-hidden': 'true', style: 'position:fixed;left:-9999px;top:0;opacity:0' }) as HTMLTextAreaElement;
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try {
+      ok = document.execCommand('copy');
+    } catch {
+      ok = false;
+    }
+    ta.remove();
+    return ok;
+  }
+}
+
 /** 在扩展页内生成下载（不经过网络）。 */
 export function downloadText(filename: string, content: string, mime = 'application/json'): void {
   const blob = new Blob([content], { type: `${mime};charset=utf-8` });

@@ -5,7 +5,7 @@ import { ForbiddenActionError, settle } from './dom';
 import { clearControl, closeCategoryModal, closeDropdownOf, drive, isGenericControl, snapshot } from './drivers';
 import { registry, relocate } from './scan';
 import type { SiteDom } from './site';
-import { mark } from './overlay';
+import { markActive } from './overlay';
 
 interface UndoEntry {
   key: string;
@@ -71,14 +71,12 @@ export async function execute(runId: string, items: ExecItem[], onProgress?: (do
         const want = it.value.t === 'text' || it.value.t === 'option' || it.value.t === 'radio' ? [it.value.text, ...(('accept' in it.value && it.value.accept) || [])] : [];
         if (want.some((w) => norm(w) === norm(before))) {
           results.push({ fieldKey: it.fieldKey, label: it.label, status: 'ok', detail: '页面已是这个值' });
-          mark(el, 'ok');
           continue;
         }
         results.push({ fieldKey: it.fieldKey, label: it.label, status: 'skipped', reason: 'has-value' });
-        mark(el, 'skip');
         continue;
       }
-      mark(el, 'active');
+      const clearMark = markActive(el);
       try {
         (el as HTMLElement).scrollIntoView?.({ block: 'center', behavior: 'instant' as ScrollBehavior });
         const r = await drive(el, kind, it.value);
@@ -86,21 +84,19 @@ export async function execute(runId: string, items: ExecItem[], onProgress?: (do
         if (r.ok) {
           log.push({ key: it.fieldKey, label: it.label, kind, el, before, previousOption, after, value: it.value });
           results.push({ fieldKey: it.fieldKey, label: it.label, status: 'ok', undoable: true, ...(r.detail ? { detail: r.detail } : {}) });
-          if (r.warn) mark(el, 'medium', '选了最接近的，请核对');
-          else mark(el, 'ok');
         } else {
           // 失败但页面已被改动（少见）：同样记录，允许撤销
           if (after !== before) log.push({ key: it.fieldKey, label: it.label, kind, el, before, previousOption, after, value: it.value });
           results.push({ fieldKey: it.fieldKey, label: it.label, status: 'failed', reason: r.reason, detail: r.detail, candidates: r.candidates, undoable: after !== before });
-          mark(el, 'fail');
         }
       } catch (e) {
         if (kind === 'select' || kind === 'remote-select' || isGenericControl(el)) await closeDropdownOf(el).catch(() => undefined);
         if (it.value.t === 'popup-pick') await closeCategoryModal().catch(() => undefined);
         const forbidden = e instanceof ForbiddenActionError;
         results.push({ fieldKey: it.fieldKey, label: it.label, status: 'failed', reason: forbidden ? 'aborted' : 'verify-failed', detail: forbidden ? (e as Error).message : '填写时出错了' });
-        mark(el, 'fail');
         if (forbidden) break;
+      } finally {
+        clearMark();
       }
       await settle(60);
     }
@@ -154,7 +150,6 @@ export async function undo(runId?: string): Promise<ExecResult[]> {
         ok = (await drive(e.el, e.kind, { t: 'option', text: e.before, search: e.before })).ok;
       }
       results.push(ok ? { ...base, status: 'ok' } : { ...base, status: 'failed', reason: 'not-supported', detail: e.kind === 'radio-button' ? '单选项无法恢复为“未选择”，请手动处理' : '无法安全恢复，请手动处理' });
-      if (ok) mark(e.el, 'none');
     }
   } finally {
     document.removeEventListener('submit', blockSubmit, true);

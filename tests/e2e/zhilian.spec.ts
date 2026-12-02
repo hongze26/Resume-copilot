@@ -266,5 +266,5 @@ test('诊断只导出操作名，保持当前预览可用', async ({ context, ex
   expect(JSON.stringify(report.report)).not.toContain('虚构姓名');
   await exec(page, panel, 'basic');
   expect((await fixtureState(page)).values.basic).toBeTruthy();
-  await expect(basic.locator('.result-ok').first()).toBeVisible();
+  await expect(basic.locator('.result-ok').first()).toBeAttached();
 });

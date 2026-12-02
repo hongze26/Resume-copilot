@@ -103,7 +103,6 @@ export async function doScan(sectionKey?: string): Promise<void> {
     await refreshSaved();
     // 扫描会重置页面上的控件登记表，所以全部计划重建
     state.plans.clear();
-    const all: PlanItem[] = [];
     // 探测到的选项、日期精度合并进字段后一起保存（大模型挑选要看选项）
     const probed = new Map<string, FieldDescriptor>();
     for (const [id, fs] of groupFields(r.fields)) {
@@ -114,11 +113,9 @@ export async function doScan(sectionKey?: string): Promise<void> {
       for (const f of merged) probed.set(f.key, f);
       const fp = planFor(sk, fi, merged);
       state.plans.set(id, fp);
-      all.push(...fp.items);
     }
     state.fields = r.fields.map((f) => probed.get(f.key) ?? f);
     await restoreOptions(state.url, [...state.plans.values()]);
-    await highlight(all);
     state.scanned = true;
   } catch (e) {
     state.error = e instanceof Error ? e.message : String(e);
@@ -126,17 +123,6 @@ export async function doScan(sectionKey?: string): Promise<void> {
     state.busy = false;
     render();
   }
-}
-
-export async function highlight(items: PlanItem[]): Promise<void> {
-  if (!state.settings?.highlightOnPage) return;
-  const marks = items.map((it) => ({
-    key: it.fieldKey,
-    state: it.level === 'skip' ? ('skip' as const) : it.level,
-    note: it.level === 'low' ? (it.skipReason === 'unrecognized' ? '未识别' : '把握不足') : it.level === 'medium' ? '需确认' : undefined,
-  }));
-  await send({ type: 'rc/clear-highlight', version: MSG_VERSION }).catch(() => undefined);
-  await send({ type: 'rc/highlight', version: MSG_VERSION, marks }).catch(() => undefined);
 }
 
 // ---------------- 执行 ----------------

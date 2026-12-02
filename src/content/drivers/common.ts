@@ -12,7 +12,6 @@ export interface DriverResult {
   /** 选项不唯一或找不到时，页面上的候选文字（给用户挑选） */
   candidates?: string[];
   /** 填上了，但不是一字不差（选了最接近的候选）：页面上标成“需确认” */
-  warn?: boolean;
 }
 
 export const OK: DriverResult = { ok: true };

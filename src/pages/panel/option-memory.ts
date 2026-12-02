@@ -1,4 +1,5 @@
 import type { FillValue, PlanItem } from '../../core/plan/types';
+import { SCHOOL_OPTION_PREFIX } from '../shared/storage';
 import type { FormPlan } from './state';
 
 export function schoolOption(url: string, item: PlanItem) {
@@ -7,7 +8,7 @@ export function schoolOption(url: string, item: PlanItem) {
   if (value?.t !== 'remote-option') return;
   const query = value.query;
   const field = item.path.slice(item.path.lastIndexOf('.') + 1);
-  const key = 'schoolOption:' + JSON.stringify([new URL(url).origin, field, item.label, query]);
+  const key = SCHOOL_OPTION_PREFIX + JSON.stringify([new URL(url).origin, field, item.label, query]);
   return { key, query };
 }
 

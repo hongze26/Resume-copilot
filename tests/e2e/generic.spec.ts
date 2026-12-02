@@ -82,7 +82,7 @@ test('专用适配器在页面上找不到区块时，改用通用识别', async
   await expect(panel.locator('.site-name')).toContainText('国聘');
   await panel.click('#scan');
   await expect(panel.locator('.banner-info', { hasText: '适配器没有在这个页面上找到' })).toBeVisible({ timeout: 30_000 });
-  await expect(panel.locator('.row-label', { hasText: /^姓名$/ }).first()).toBeVisible();
+  await expect(panel.locator('.row-label', { hasText: /^姓名$/ }).first()).toBeAttached();
 });
 
 test('通用识别：只读展示的区块点“编辑”后扫描填写；经历类记录旁的“编辑”不点，不点保存', async ({ context, extensionId }) => {
@@ -159,7 +159,7 @@ test('通用网申切换标签保留勾选，重新扫描后可以撤销', async
   await panel.locator('#scan').evaluate((b: HTMLButtonElement) => b.click());
   const plan = panel.locator('.form-plan').filter({ has: panel.locator('.row-label', { hasText: /^姓名$/ }) });
   const choices = plan.locator('.row input:checked');
-  await expect(choices.first()).toBeVisible();
+  await expect(choices.first()).toBeAttached();
   const count = await choices.count();
   await choices.last().evaluate((b: HTMLInputElement) => b.click());
   await other.bringToFront();

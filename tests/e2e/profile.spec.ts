@@ -1,6 +1,6 @@
 // 档案管理页：示例导入、编辑后需重新核对、导出、v0 迁移导入、简历文本提取、删除全部。
 import { readFileSync } from 'node:fs';
-import { expect, externalRequests, test } from './fixtures';
+import { expect, externalRequests, sampleProfile, test } from './fixtures';
 import { makeDocx, makePdf, writeTemp } from './files';
 
 test.describe('档案管理页', () => {
@@ -74,12 +74,26 @@ test.describe('档案管理页', () => {
     expect(externalRequests(requests)).toEqual([]);
   });
 
-  test('备份包含定制适配器和设置：导出后删除全部，再导入能恢复', async ({ context, extensionId, requests }) => {
+  test('在左栏新增自定义字段，导出后可恢复档案、适配器、设置和学校选项', async ({ context, extensionId, requests }) => {
     const page = await context.newPage();
     await page.goto(`chrome-extension://${extensionId}/profile.html`);
     await page.getByRole('button', { name: '载入示例档案' }).click();
     await page.locator('dialog').getByRole('button', { name: '替换' }).click();
     await expect(page.getByTestId('review-state')).toContainText('已核对');
+    const custom = page.locator('.sidebar #sec-custom');
+    const add = custom.getByRole('button', { name: /添加一条自定义字段/ });
+    await expect(add).toBeInViewport();
+    const [left, right] = await Promise.all([custom.boundingBox(), page.locator('#sec-basic').boundingBox()]);
+    expect(left!.x + left!.width).toBeLessThan(right!.x);
+    await add.click();
+    const customLabel = custom.locator('#custom-0-label');
+    await expect(customLabel).toBeFocused();
+    await customLabel.fill('体重(kg)');
+    await custom.locator('#custom-0-value').fill('52');
+    await page.getByRole('button', { name: '导出备份' }).click();
+    await expect(page.getByText('请先保存档案，再导出备份')).toBeVisible();
+    await page.getByRole('button', { name: '保存', exact: true }).click();
+    await expect(page.getByTestId('save-state')).toContainText('已保存');
     const adapter = {
       id: 'custom-backup-test',
       name: '某企业招聘',
@@ -89,7 +103,12 @@ test.describe('档案管理页', () => {
       sections: [{ key: 't:个人信息', title: '个人信息', collection: 'single' }],
       fields: [{ section: 't:个人信息', label: '姓名', path: 'basic.name' }],
     };
-    await page.evaluate(async (a) => chrome.storage.local.set({ customAdapters: [a], settings: { followPage: false } }), adapter);
+    const schoolKey = 'schoolOption:["https://jobs.example.com","school","学校名称","示例财经大学"]';
+    const schoolOption = '示例财经大学（主校区）';
+    await page.evaluate(async ({ adapter, schoolKey, schoolOption }) => {
+      await chrome.storage.local.set({ customAdapters: [adapter], settings: { followPage: false }, [schoolKey]: schoolOption, aiConfig: { model: 'example' } });
+      await chrome.storage.session.set({ aiKey: 'test-key' });
+    }, { adapter, schoolKey, schoolOption });
 
     const dl = page.waitForEvent('download');
     await page.getByRole('button', { name: '导出备份' }).click();
@@ -99,7 +118,8 @@ test.describe('档案管理页', () => {
     const exported = JSON.parse(readFileSync(file!, 'utf8'));
     expect(exported.schemaVersion).toBe(1);
     expect(exported['x-backup'].customAdapters).toEqual([adapter]);
-    expect(JSON.stringify(exported)).not.toContain('apiKey');
+    expect(exported['x-backup'].schoolOptions).toEqual({ [schoolKey]: schoolOption });
+    expect(JSON.stringify(exported)).not.toMatch(/aiConfig|test-key/);
 
     await page.getByRole('button', { name: '删除全部本地数据' }).click();
     await page.locator('dialog').getByRole('button', { name: '继续' }).click();
@@ -107,12 +127,29 @@ test.describe('档案管理页', () => {
     expect(Object.keys(await page.evaluate(async () => chrome.storage.local.get(null)))).toEqual([]);
 
     await page.locator('#import-file').setInputFiles(file!);
-    await expect(page.locator('dialog')).toContainText('1 个定制适配器（某企业招聘）');
+    await expect(page.locator('dialog')).toContainText('定制适配器 1 个（某企业招聘）');
+    await expect(page.locator('dialog')).toContainText('学校或专业选项 1 项');
     await page.locator('dialog').getByRole('button', { name: '替换' }).click();
     await expect(page.locator('#basic-name')).not.toHaveValue('');
-    const after = await page.evaluate(async () => chrome.storage.local.get(['customAdapters', 'settings']));
+    await expect(customLabel).toHaveValue('体重(kg)');
+    await expect(custom.locator('#custom-0-value')).toHaveValue('52');
+    const after = await page.evaluate(async (key) => chrome.storage.local.get(['customAdapters', 'settings', key]), schoolKey);
     expect(after.customAdapters).toEqual([adapter]);
     expect((after.settings as { followPage: boolean }).followPage).toBe(false);
+    expect(after[schoolKey]).toBe(schoolOption);
+
+    const older = writeTemp('backup-0.14.0.json', JSON.stringify({
+      ...sampleProfile(),
+      'x-backup': { formatVersion: 1, customAdapters: [adapter], settings: { followPage: true, highlightOnPage: true } },
+    }));
+    await page.locator('#import-file').setInputFiles(older);
+    await expect(page.locator('dialog')).toContainText('当前档案');
+    await page.locator('dialog').getByRole('button', { name: '替换' }).click();
+    await expect(custom.locator('.record')).toHaveCount(0);
+    const migrated = await page.evaluate(async (key) => chrome.storage.local.get(['customAdapters', 'settings', key]), schoolKey);
+    expect(migrated.customAdapters).toEqual([adapter]);
+    expect((migrated.settings as { followPage: boolean }).followPage).toBe(true);
+    expect(migrated[schoolKey]).toBe(schoolOption);
     expect(externalRequests(requests)).toEqual([]);
   });
 

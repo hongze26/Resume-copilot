@@ -114,6 +114,10 @@ export interface PlanItem {
   longtext?: boolean;
   dependency?: boolean; // 会改变字段集合（学历等），先执行并重新扫描
   derived?: boolean;
+  /** 档案里这一项的纯文字（日期写成 2024-09-01），供本人在网页上自己填时复制。只在侧边栏使用，不发给网页。 */
+  copyText?: string;
+  /** copyText 在侧边栏上的显示（证件号等打码）；没有时直接显示 copyText */
+  copyLabel?: string;
   order: number;
   score?: number;
   kind: FieldDescriptor['kind'];

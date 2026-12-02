@@ -32,6 +32,8 @@ export interface FormPlan {
   runIds: string[];
   progress?: { done: number; total: number; label: string };
   stopped?: string;
+  /** 预览里本人点开过的折叠组（已确定、不用处理、已填写的结果），重绘时保持展开 */
+  openGroups?: Set<string>;
 }
 
 export function initialState() { return {

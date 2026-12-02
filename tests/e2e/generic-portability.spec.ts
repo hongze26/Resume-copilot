@@ -21,6 +21,8 @@ test('陌生叫法可直接对应档案，保留其他勾选，下次读最新�
   await scan(panel);
   const inbox = row(panel, '回执收件处');
   await expect(inbox.locator('.badge')).toHaveText('低');
+  // 确定能填的项默认收起在“已确定”一组里，点开后才能取消勾选
+  await panel.locator('details[data-group="sure"] > summary').click();
   await row(panel, '姓名').locator('input[type=checkbox]').uncheck();
   await inbox.getByRole('button', { name: '指定档案字段' }).click();
   await panel.getByLabel('对应的档案字段').selectOption('contact.email');
@@ -37,6 +39,7 @@ test('陌生叫法可直接对应档案，保留其他勾选，下次读最新�
   const other = await openWithPanel(context, extensionId, url.replace('127.0.0.1', 'localhost'));
   await scan(other.panel);
   await expect(row(other.panel, '回执收件处').locator('.badge')).toHaveText('低');
+  await again.panel.locator('details[data-group="sure"] > summary').click();
   await row(again.panel, '回执收件处').locator('summary').click();
   await row(again.panel, '回执收件处').getByRole('button', { name: '指定档案字段' }).click();
   await again.panel.getByLabel('对应的档案字段').selectOption('');
