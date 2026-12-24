@@ -1,14 +1,16 @@
 // Content Script 入口：只读取页面结构、执行已确认的写入。完整档案从不进入这里。
 import { isRequest, MSG_VERSION, type PageEvent, type Request, type Response, type SectionInfoMsg } from '../core/messages';
 import { diagnose } from './diag';
-import { execute, undo } from './exec';
+import { execute, protectForms, undo } from './exec';
 import { snapshot } from './drivers';
 import { norm } from '../core/normalize/text';
+import { sanitizeHints } from '../core/platform-hints';
+import { platformInfo, setCustomHints } from './platform';
 import { isVisible, text } from './dom';
-import { clearMarks, mark } from './overlay';
 import { probe } from './probe';
-import { describeFormWithValues, frameStats, registry, scan } from './scan';
-import { resumeSectionTitles, siteDomFor, type SiteDom } from './site';
+import { describeFormWithValues, fileSlot, frameStats, labelOf, registry, relocate, scan } from './scan';
+import { flash } from './overlay';
+import { hasInlineGroups, resumeSectionTitles, siteDomFor, type SiteDom } from './site';
 
 declare const __VERSION__: string;
 
@@ -17,6 +19,7 @@ const w = window as unknown as Record<string, unknown>;
 
 if (!w[FLAG]) {
   w[FLAG] = true;
+  const documentId = crypto.randomUUID?.() ?? String(performance.timeOrigin);
   let currentSite: SiteDom = siteDomFor('generic');
 
   const sectionsInfo = (site: SiteDom): SectionInfoMsg[] => site.findSections().map((s) => site.info(s));
@@ -74,7 +77,7 @@ if (!w[FLAG]) {
     'click',
     (e) => {
       try {
-        if (currentSite.id === 'generic') return;
+        if (!e.isTrusted || currentSite.id === 'generic') return;
         const t = e.target instanceof Element ? e.target.closest('button, [role="button"], a') : null;
         if (!t || !(currentSite.isSaveButton ? currentSite.isSaveButton(t) : /^(保存|确定|完成)$/.test(norm(text(t))))) return;
         const section = currentSite.sectionOf(t);
@@ -97,8 +100,9 @@ if (!w[FLAG]) {
   async function handle(req: Request): Promise<Response> {
     switch (req.type) {
       case 'rc/ping':
-        return { ok: true, type: 'rc/ping', version: MSG_VERSION };
+        return { ok: true, type: 'rc/ping', version: MSG_VERSION, documentId };
       case 'rc/scan': {
+        setCustomHints(sanitizeHints(req.hints));
         currentSite = siteDomFor(req.adapterId);
         const fields = scan(currentSite, { sectionKey: req.sectionKey });
         const generic = currentSite.id === 'generic';
@@ -110,7 +114,46 @@ if (!w[FLAG]) {
           url: location.href,
           frames: frameStats(),
           pageSections: generic ? resumeSectionTitles() : undefined,
+          platform: generic ? platformInfo() : undefined,
+          inlineGroups: generic ? hasInlineGroups() : undefined,
         };
+      }
+      case 'rc/attach': {
+        const reg = registry.get(req.key);
+        const input = reg?.el as HTMLInputElement | undefined;
+        const slot = input && fileSlot(input, labelOf(input, input));
+        if (!input || !slot || reg?.kind !== 'upload' || reg.label !== labelOf(input, input) ||
+            !(slot === 'resume' ? req.mime === 'application/pdf' : /^image\/(png|jpeg)$/.test(req.mime))) {
+          return { ok: false, error: '文件框已变化，请重新扫描' };
+        }
+        const accept = input.accept.toLowerCase().split(',').map((s) => s.trim());
+        if (input.accept && !accept.some((a) => a === req.mime || (a === 'image/*' && slot === 'portrait') || (a.startsWith('.') && req.name.toLowerCase().endsWith(a)))) {
+          return { ok: false, error: '网站不接受这个文件格式' };
+        }
+        const transfer = new DataTransfer();
+        const bytes = Uint8Array.from(atob(req.data), (c) => c.charCodeAt(0));
+        transfer.items.add(new File([bytes], req.name, { type: req.mime }));
+        const release = protectForms();
+        try {
+          input.files = transfer.files;
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+        } finally { release(); }
+        return { ok: true, type: req.type };
+      }
+      case 'rc/read-fields': {
+        const values: Record<string, string> = {};
+        for (const key of req.keys) {
+          const el = relocate(currentSite, key);
+          const field = registry.get(key);
+          if (req.presence) {
+            if (!el || !field) continue;
+            const file = el.matches('input[type=file]') ? el as HTMLInputElement : undefined;
+            const now = file ? file.files?.length : snapshot(el, field.kind).trim();
+            values[key] = now && now !== 'false' ? '1' : '';
+          } else if (el && field && !el.matches('input[type=password],input[type=hidden],input[type=file]')) values[key] = snapshot(el, field.kind);
+        }
+        return { ok: true, type: req.type, values };
       }
       case 'rc/probe':
         return { ok: true, type: 'rc/probe', probes: await probe(req.keys) };
@@ -123,9 +166,6 @@ if (!w[FLAG]) {
       }
       case 'rc/undo':
         return { ok: true, type: 'rc/undo', results: await undo(req.runId) };
-      case 'rc/sections':
-        currentSite = siteDomFor(req.adapterId);
-        return { ok: true, type: 'rc/sections', sections: sectionsInfo(currentSite) };
       case 'rc/saved-records': {
         const site = siteDomFor(req.adapterId);
         const s = site.findSections().find((x) => x.key === req.sectionKey);
@@ -138,15 +178,6 @@ if (!w[FLAG]) {
         const r = await site.openForm(s);
         return { ok: true, type: 'rc/open-form', status: r.status };
       }
-      case 'rc/highlight':
-        for (const m of req.marks) {
-          const reg = registry.get(m.key);
-          if (reg) mark(reg.el, m.state, m.note);
-        }
-        return { ok: true, type: 'rc/highlight' };
-      case 'rc/clear-highlight':
-        clearMarks();
-        return { ok: true, type: 'rc/highlight' };
       case 'rc/scroll-to': {
         const site = siteDomFor(req.adapterId);
         const s = site.findSections().find((x) => x.key === req.sectionKey);
@@ -154,12 +185,20 @@ if (!w[FLAG]) {
         lastInView = req.sectionKey;
         return { ok: true, type: 'rc/scroll-to' };
       }
-      case 'rc/read-form': {
-        const site = siteDomFor(req.adapterId);
-        const s = site.findSections().find((x) => x.key === req.sectionKey);
-        if (!s) return { ok: true, type: 'rc/read-form', values: [] };
-        const values = site.openForms(s).flatMap((form, i) => describeFormWithValues(site, s, form, i, snapshot)).map((f) => ({ key: f.key, label: f.label, id: f.id, kind: f.kind, formIndex: f.formIndex, text: f.text, section: f.section, sectionKey: f.sectionKey, placeholder: f.placeholder, options: f.options, disabled: f.disabled }));
-        return { ok: true, type: 'rc/read-form', values };
+      case 'rc/locate': {
+        let el: Element | null | undefined = relocate(currentSite, req.fieldKey);
+        if (!el?.isConnected) return { ok: true, type: 'rc/locate', found: false };
+        // 隐藏的输入框（单选、被组件盖住的 input）：往上找第一个看得见的外框
+        for (let i = 0; el && i < 6; i++) {
+          const r = el.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0) break;
+          el = el.parentElement;
+        }
+        if (!el) return { ok: true, type: 'rc/locate', found: false };
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        flash(el);
+        if (req.focus && el.matches('input:not([type]), input[type=text], input[type=email], input[type=tel], input[type=number], textarea') && !(el as HTMLInputElement).readOnly) (el as HTMLElement).focus({ preventScroll: true });
+        return { ok: true, type: 'rc/locate', found: true };
       }
       case 'rc/diagnose': {
         const site = siteDomFor(req.adapterId);
@@ -169,11 +208,19 @@ if (!w[FLAG]) {
     }
   }
 
+  let active = false;
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     // 只接受本扩展自身发来的消息
     if (sender.id !== chrome.runtime.id) return false;
     if (!isRequest(msg)) return false;
+    const exclusive = !['rc/ping', 'rc/scroll-to', 'rc/locate', 'rc/saved-records'].includes(msg.type);
+    if (exclusive && active) {
+      sendResponse({ ok: false, error: '上一项操作尚未完成，请稍后再试' });
+      return false;
+    }
+    if (exclusive) active = true;
     handle(msg)
+      .finally(() => { if (exclusive) active = false; })
       .then(sendResponse)
       .catch((e: unknown) => sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) } satisfies Response));
     return true;

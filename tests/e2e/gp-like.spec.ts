@@ -36,6 +36,11 @@ async function resultsText(panel: Page, key: string): Promise<string[]> {
   return section(panel, key).locator('.results .result').allTextContents();
 }
 
+/** 没填上的项（填上的“中”会列出值供核对，不算失败）。 */
+async function failures(panel: Page, key: string): Promise<string[]> {
+  return section(panel, key).locator('.results .result:not(.result-ok)').filter({ hasText: '：' }).allTextContents();
+}
+
 async function pickCandidate(panel: Page, key: string, label: string | RegExp, index = 0) {
   await row(panel, key, label).first().locator('select').selectOption(String(index));
 }
@@ -65,7 +70,7 @@ test.describe('国聘同结构夹具', () => {
     await exec(page, panel, 'basic');
 
     const res = await resultsText(panel, 'basic');
-    expect(res.filter((r) => r.includes('：'))).toEqual([]); // 没有失败项
+    expect(await failures(panel, 'basic')).toEqual([]); // 没有失败项
     const st = await fixtureState(page);
     expect(st.values.basic).toMatchObject({
       email: 'sample.applicant@example.com',
@@ -111,9 +116,12 @@ test.describe('国聘同结构夹具', () => {
     expect(await levelOf(panel, 'education', '在校经历')).toBe('中');
     await pickCandidate(panel, 'education', '在校经历');
     await exec(page, panel, 'education');
+    expect((await fixtureState(page)).values.education.biz_zsb7Q2).not.toBe('否');
+    await edu.getByRole('button', { name: '填写勾选的新增字段' }).click();
+    await expect(edu.locator('.additional-fields')).toHaveCount(0);
     let res = await resultsText(panel, 'education');
-    expect(res.filter((r) => r.includes('：'))).toEqual([]);
-    await expect(edu).toContainText('是否专升本'); // 新出现的条件字段一并填写
+    expect(await failures(panel, 'education')).toEqual([]);
+    await expect(edu).toContainText('是否专升本');
     let v = (await fixtureState(page)).values.education;
     expect(v).toMatchObject({
       education: '本科',
@@ -144,8 +152,10 @@ test.describe('国聘同结构夹具', () => {
     await openAndPlan(panel, 'education', /添加并准备第 2 条/);
     await pickCandidate(panel, 'education', '在校经历');
     await exec(page, panel, 'education');
+    await edu.getByRole('button', { name: '填写勾选的新增字段' }).click();
+    await expect(edu.locator('.additional-fields')).toHaveCount(0);
     res = await resultsText(panel, 'education');
-    expect(res.filter((r) => r.includes('：'))).toEqual([]);
+    expect(await failures(panel, 'education')).toEqual([]);
     v = (await fixtureState(page)).values.education;
     expect(v).toMatchObject({
       education: '硕士',
@@ -185,7 +195,7 @@ test.describe('国聘同结构夹具', () => {
     await pickCandidate(panel, 'work', '工作内容');
     await exec(page, panel, 'work');
     const res = await resultsText(panel, 'work');
-    expect(res.filter((r) => r.includes('：'))).toEqual([]);
+    expect(await failures(panel, 'work')).toEqual([]);
     const v = (await fixtureState(page)).values.work;
     expect(v).toMatchObject({
       company_name: '示例能源集团财务有限公司',
@@ -231,8 +241,8 @@ test.describe('国聘同结构夹具', () => {
     const { page, panel } = await openWithPanel(context, extensionId, `${GP}?prefill=1`);
     await scan(panel);
     await expect(section(panel, 'basic').locator('.form-plan')).toBeVisible();
-    expect(await levelOf(panel, 'basic', '邮箱')).toBe('跳过');
-    await expect(row(panel, 'basic', '邮箱')).toContainText('已经有内容');
+    await expect(row(panel, 'basic', '邮箱')).toContainText('keep.me@example.com');
+    await expect(row(panel, 'basic', '邮箱').getByRole('checkbox')).not.toBeChecked();
     await exec(page, panel, 'basic');
     expect((await fixtureState(page)).values.basic.email).toBe('keep.me@example.com');
   });
@@ -277,4 +287,21 @@ test.describe('国聘同结构夹具', () => {
     expect(report.fields.some((f: { label: string }) => f.label === '学历')).toBe(true);
     for (const secret of ['keep.me@example.com', '林示例', '张三丰', '139****0000', '999***']) expect(text).not.toContain(secret);
   });
+});
+
+test('同一学校的本科和硕士可以先后填写', async ({ context, extensionId }) => {
+  const profile = sampleProfile();
+  const education = profile.education as Array<{ school: string }>;
+  for (const record of education) record.school = '示例财经大学';
+  await setProfile(context, extensionId, profile);
+  const { page, panel } = await openWithPanel(context, extensionId, GP);
+  await scan(panel);
+  await openAndPlan(panel, 'education', /添加并准备第 1 条/);
+  await exec(page, panel, 'education');
+  const sec = section(panel, 'education');
+  await sec.getByRole('button', { name: '填写勾选的新增字段' }).click();
+  await expect(sec.locator('.additional-fields')).toHaveCount(0);
+  await clickSave(page, 'education');
+  await openAndPlan(panel, 'education', /添加并准备第 2 条/);
+  await expect(row(panel, 'education', /^学历$/).locator('.row-value')).toContainText('硕士');
 });

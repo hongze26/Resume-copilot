@@ -1,6 +1,7 @@
 // 标签页跟踪：侧边栏绑定哪个标签页、切换标签页时保存/恢复各自的状态、页面跳转后重置。
+import { restoreProgress } from './session';
 import { toast } from '../shared/ui';
-import { state, setState, pickAdapter, tabStates, scrollPositions, working, resetPageState, initialState, fixedTabId } from './state';
+import { state, setState, pickAdapter, adapterOverride, tabStates, scrollPositions, working, resetPageState, initialState, fixedTabId } from './state';
 import { render } from './render';
 
 let pendingActivation = false;
@@ -22,11 +23,12 @@ export async function resolveTab(): Promise<void> {
   } catch {
     t = undefined;
   }
+  const previousTab = state.tabId;
   state.tabId = t?.id;
   // 没有“读取标签页网址”的权限时 url 为空（浏览器的限制）：此时不能当成“没有适配器的网站”处理
   state.url = t?.url ?? t?.pendingUrl ?? '';
   state.urlBlocked = !!t && !state.url;
-  state.adapter = pickAdapter(state.url, state.tabId);
+  if (!state.scanned || previousTab !== state.tabId) state.adapter = pickAdapter(state.url, state.tabId);
 }
 
 /** 在用户点击中申请“读取标签页网址”（可选权限，只申请一次）。 */
@@ -64,10 +66,14 @@ export async function activateTab() {
   setState(tabStates.get(tab.id) ?? initialState());
   state.profile = previous.profile;
   state.settings = previous.settings;
+  state.backupDue = previous.backupDue;
   state.tabId = tab.id;
   state.url = tab.url ?? tab.pendingUrl ?? '';
   state.urlBlocked = !state.url;
-  state.adapter = pickAdapter(state.url, state.tabId);
+  if (!state.scanned) {
+    state.adapter = pickAdapter(state.url, state.tabId);
+    await restoreProgress();
+  }
   render();
   window.scrollTo(0, scrollPositions.get(tab.id) ?? 0);
 }
@@ -77,7 +83,7 @@ if (fixedTabId === undefined) {
     if (info.windowId === panelWindowId) void activateTab();
   });
 }
-chrome.tabs.onRemoved.addListener((id) => { tabStates.delete(id); scrollPositions.delete(id); });
+chrome.tabs.onRemoved.addListener((id) => { tabStates.delete(id); scrollPositions.delete(id); adapterOverride.delete(id); });
 chrome.tabs.onUpdated.addListener(async (id, info) => {
   if (info.status !== 'loading' && !info.url) return;
   tabStates.delete(id);

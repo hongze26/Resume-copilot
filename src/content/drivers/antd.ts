@@ -12,14 +12,17 @@ import {
   focusEl,
   isLeaving,
   isVisible,
+  nextFrame,
   openOverlays,
   safeClick,
   safeMouseDown,
   setNativeValue,
   settle,
+  settleUntil,
   sleep,
   text,
   TimeoutError,
+  until,
   waitFor,
   waitOverlaysClosed,
   waitStable,
@@ -50,7 +53,7 @@ export function snapshotAntd(el: Element, kind: string): string {
   }
 }
 
-function formItemHasError(el: Element): boolean {
+export function formItemHasError(el: Element): boolean {
   const item = el.closest('.ant-form-item');
   return !!item && item.classList.contains('ant-form-item-has-error');
 }
@@ -67,9 +70,8 @@ async function fillRadioButton(el: Element, target: string, accept?: string[]): 
   if (w.classList.contains('ant-radio-button-wrapper-disabled') || w.classList.contains('ant-radio-wrapper-disabled')) return fail('locked');
   const input = w.querySelector('input') ?? w;
   safeClick(input);
-  await settle();
-  const ok = w.classList.contains('ant-radio-button-wrapper-checked') || w.classList.contains('ant-radio-wrapper-checked');
-  return ok ? OK : fail('verify-failed');
+  const checked = () => w.classList.contains('ant-radio-button-wrapper-checked') || w.classList.contains('ant-radio-wrapper-checked');
+  return (await settleUntil(checked)) ? OK : fail('verify-failed');
 }
 
 // ---------------- antd Select ----------------
@@ -94,7 +96,7 @@ function dropdownOf(el: Element): Element | null {
 }
 
 function optionTexts(dd: Element): string[] {
-  return Array.from(dd.querySelectorAll('.ant-select-item-option')).map((o) => o.getAttribute('title') || text(o.querySelector('.ant-select-item-option-content')) || text(o));
+  return Array.from(dd.querySelectorAll('.ant-select-item-option:not(.ant-select-item-option-disabled):not([aria-disabled=true])')).filter(isVisible).map((o) => o.getAttribute('title') || text(o.querySelector('.ant-select-item-option-content')) || text(o));
 }
 
 function isOpen(el: Element): boolean {
@@ -126,7 +128,7 @@ export async function closeSelect(el: Element): Promise<void> {
   while (Date.now() - start < 600) {
     const anyOpen = Array.from(document.querySelectorAll('.ant-select-dropdown:not(.ant-select-dropdown-hidden)')).some(isVisible);
     if (!anyOpen) break;
-    await sleep(50);
+    await nextFrame();
   }
 }
 
@@ -138,7 +140,7 @@ async function typeSearch(el: Element, q: string): Promise<void> {
 }
 
 function pickOption(dd: Element, title: string): Element | undefined {
-  return Array.from(dd.querySelectorAll('.ant-select-item-option')).find((o) => norm(o.getAttribute('title') || text(o)) === norm(title));
+  return Array.from(dd.querySelectorAll('.ant-select-item-option:not(.ant-select-item-option-disabled):not([aria-disabled=true])')).filter(isVisible).find((o) => norm(o.getAttribute('title') || text(o)) === norm(title));
 }
 
 function selectedText(el: Element): string {
@@ -178,7 +180,6 @@ async function fillSelect(el: Element, v: Extract<FillValue, { t: 'option' }>): 
       dd = dropdownOf(el) ?? dd;
       hits = optionTexts(dd).filter(matchFn);
     }
-    hits = [...new Set(hits)];
     if (hits.length !== 1) {
       const cands = hits.length > 1 ? hits : optionTexts(dd).slice(0, 10);
       await closeSelect(el);
@@ -191,7 +192,7 @@ async function fillSelect(el: Element, v: Extract<FillValue, { t: 'option' }>): 
     }
     fireMouse(opt, 'mousemove');
     safeClick(opt);
-    await settle();
+    await settleUntil(() => norm(selectedText(el)) === norm(hits[0]));
     if (isOpen(el)) await closeSelect(el);
     const got = selectedText(el);
     if (norm(got) !== norm(hits[0])) return fail('verify-failed', '选中后显示的内容不一致');
@@ -232,17 +233,22 @@ async function fillRemoteSelect(el: Element, v: Extract<FillValue, { t: 'remote-
       await closeSelect(el);
       return fail('timeout', '远程搜索没有返回结果');
     }
-    opts = optionTexts(dd);
+    await closeSelect(el);
+    return fail('no-option', '没有稳定的同名候选', optionTexts(dd).slice(0, 10));
   }
-  const hits = [...new Set(opts.filter((o) => accept.includes(norm(o))))];
+  const hits = opts.filter((o) => accept.includes(norm(o)));
   if (hits.length !== 1) {
     await closeSelect(el);
     return fail('no-option', hits.length > 1 ? '多个候选完全相同' : '候选中没有名称完全相等的项', opts.slice(0, 10));
   }
-  const dd = dropdownOf(el)!;
-  const opt = pickOption(dd, hits[0])!;
+  const dd = dropdownOf(el);
+  const opt = dd && pickOption(dd, hits[0]);
+  if (!opt) {
+    await closeSelect(el);
+    return fail('no-option');
+  }
   safeClick(opt);
-  await settle(250);
+  await settleUntil(() => norm(selectedText(el)) === norm(hits[0]), 250);
   if (isOpen(el)) await closeSelect(el);
   return norm(selectedText(el)) === norm(hits[0]) ? OK : fail('verify-failed');
 }
@@ -542,10 +548,11 @@ export async function closeOpenPickers(): Promise<void> {
   for (let i = 0; i < 3 && pickerDropdown(); i++) {
     const active = document.activeElement instanceof HTMLElement ? document.activeElement : document.body;
     fireKey(active, 'Escape');
-    await sleep(80);
+    await until(() => !pickerDropdown(), 80);
     if (!pickerDropdown()) break;
-    for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) fireMouse(document.body, t);
-    await sleep(120);
+    safeMouseDown(document.body);
+    fireMouse(document.body, 'mouseup');
+    await until(() => !pickerDropdown(), 120);
   }
   await waitOverlaysClosed('.ant-picker-dropdown', 'ant-picker-dropdown-hidden', 600);
 }
@@ -616,7 +623,7 @@ function targetText(t: DateParts | 'present'): string {
 async function closePicker(input: HTMLInputElement): Promise<void> {
   if (pickerDropdown()) {
     fireKey(input, 'Escape');
-    await sleep(80);
+    await until(() => !pickerDropdown(), 80);
   }
   if (pickerDropdown()) await closeOpenPickers();
   blurEl(input);
@@ -655,14 +662,15 @@ async function fillDate(el: Element, target: DateParts | 'present'): Promise<Dri
     r = await pickDateCascade(target);
     if (r.ok) await confirmPickerIfNeeded();
   }
-  await settle(200);
+  const shows = () => target !== undefined && groupShown(el).some((v) => shownMatches(v, target));
+  if (r.ok) await settleUntil(shows, 200);
   if (!r.ok) {
     await closePicker(opener);
     return r;
   }
   if (pickerDropdown()) await closePicker(opener);
   else blurEl(opener);
-  await settle();
+  await settleUntil(shows);
   // 核验：同组任何一个输入框（显示框 / 面板 / 隐藏值）显示目标即可
   const shown = groupShown(el);
   if (!shown.some((v) => shownMatches(v, target))) {
@@ -683,7 +691,8 @@ async function pickDateCascade(target: DateParts): Promise<DriverResult> {
     const before = dd.innerHTML.length;
     const r = await navigateAndPick(target, kind);
     if (!r.ok) return r;
-    await sleep(120);
+    // 面板关上，或年 → 月 → 日下钻
+    await until(() => !pickerDropdown() || panelKind(pickerDropdown()!) !== kind, 120);
     const after = pickerDropdown();
     if (!after) return OK;
     const nk = panelKind(after);
@@ -774,9 +783,7 @@ export async function clearAntd(el: Element, kind: string): Promise<boolean> {
     const clear = el.querySelector('.ant-select-clear');
     if (!clear) return false;
     fireMouse(el, 'mouseenter');
-    fireMouse(clear, 'mousedown');
-    fireMouse(clear, 'mouseup');
-    fireMouse(clear, 'click');
+    safeClick(clear);
     await settle();
     if (isOpen(el)) await closeSelect(el);
     return !el.querySelector('.ant-select-selection-item');
@@ -785,9 +792,7 @@ export async function clearAntd(el: Element, kind: string): Promise<boolean> {
     const clear = el.querySelector('.ant-picker-clear') ?? el.parentElement?.querySelector('.ant-input-clear-icon');
     if (!clear) return false;
     fireMouse(el, 'mouseenter');
-    fireMouse(clear, 'mousedown');
-    fireMouse(clear, 'mouseup');
-    fireMouse(clear, 'click');
+    safeClick(clear);
     await settle();
     if (pickerDropdown()) fireKey(document.activeElement ?? document.body, 'Escape');
     return Array.from(el.querySelectorAll('input')).every((i) => i.value === '') || (el instanceof HTMLInputElement && el.value === '');
@@ -819,7 +824,7 @@ async function probeSelect(el: Element): Promise<Partial<ProbeResult>> {
   try {
     const dd = await waitFor(() => visibleSelectDropdown(el), 2000, '下拉框展开');
     await sleep(120);
-    const opts = Array.from(dd.querySelectorAll('.ant-select-item-option')).map((o) => o.getAttribute('title') || text(o));
+    const opts = Array.from(dd.querySelectorAll('.ant-select-item-option:not(.ant-select-item-option-disabled):not([aria-disabled=true])')).filter(isVisible).map((o) => o.getAttribute('title') || text(o));
     const holder = dd.querySelector('.rc-virtual-list-holder') as HTMLElement | null;
     const partial = !!holder && holder.scrollHeight > holder.clientHeight + 2;
     return { options: opts, optionsPartial: partial || opts.length === 0 };

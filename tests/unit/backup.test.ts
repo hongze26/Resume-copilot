@@ -15,10 +15,12 @@ const def = (id: string, name = '某企业招聘'): CustomAdapterDef => ({
   sections: [{ key: 't:个人信息', title: '个人信息', collection: 'single' }],
   fields: [{ section: 't:个人信息', label: '姓名', path: 'basic.name' }],
 });
+const schoolKey = 'schoolOption:["https://jobs.example.com","school","学校名称","示例大学"]';
 
 describe('备份文件', () => {
-  it('备份包含档案、定制适配器和设置；拆开后档案部分仍通过校验', () => {
-    const file = JSON.parse(JSON.stringify(packBackup(sampleProfile(), [def('custom-a')], { ...DEFAULT_SETTINGS, followPage: false })));
+  it('备份包含档案、定制适配器、设置和已记住的选项；拆开后档案部分仍通过校验', () => {
+    const stored = { [schoolKey]: '示例大学（主校区）', aiConfig: { model: 'model' }, aiKey: 'key' };
+    const file = JSON.parse(JSON.stringify(packBackup(sampleProfile(), [def('custom-a')], { ...DEFAULT_SETTINGS, followPage: false }, stored)));
     expect(file.basic.name).toBe(sampleProfile().basic.name);
     expect(file[BACKUP_EXTRA_KEY].customAdapters).toHaveLength(1);
     const { profile, extras } = unpackBackup(file);
@@ -26,12 +28,14 @@ describe('备份文件', () => {
     expect(validateProfile(migrateToCurrent(profile).profile)).toEqual([]);
     expect(extras.customAdapters[0]).toEqual(def('custom-a'));
     expect(extras.settings.followPage).toBe(false);
+    expect(extras.schoolOptions).toEqual({ [schoolKey]: '示例大学（主校区）' });
+    expect(file[BACKUP_EXTRA_KEY].schoolOptions).toEqual(extras.schoolOptions);
   });
 
   it('旧备份（只有档案）照常导入，没有附加内容', () => {
     const { profile, extras } = unpackBackup(JSON.parse(JSON.stringify(sampleProfile())));
     expect(validateProfile(migrateToCurrent(profile).profile)).toEqual([]);
-    expect(extras).toEqual({ customAdapters: [], settings: {} });
+    expect(extras).toEqual({ customAdapters: [], settings: {}, schoolOptions: {} });
   });
 
   it('结构不完整或多余的内容被丢弃', () => {
@@ -46,8 +50,8 @@ describe('备份文件', () => {
     const out = sanitizeCustomDefs(bad);
     expect(out.map((d) => d.id)).toEqual(['custom-d']);
     expect(out[0]).toEqual(def('custom-d'));
-    const { extras } = unpackBackup({ ...sampleProfile(), [BACKUP_EXTRA_KEY]: { customAdapters: 'x', settings: { followPage: 'yes', unknown: true } } });
-    expect(extras).toEqual({ customAdapters: [], settings: {} });
+    const { extras } = unpackBackup({ ...sampleProfile(), [BACKUP_EXTRA_KEY]: { customAdapters: 'x', settings: { followPage: 'yes', unknown: true }, schoolOptions: { [schoolKey]: 1, aiKey: 'x' } } });
+    expect(extras).toEqual({ customAdapters: [], settings: {}, schoolOptions: {} });
   });
 
   it('导入时同 id 的适配器被备份里的替换，其余保留', () => {

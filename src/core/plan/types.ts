@@ -38,14 +38,18 @@ export interface FieldDescriptor {
   isEmpty: boolean;
   options?: string[]; // 可见选项文字（原生 select / radio 组，或 probe 得到）
   optionsPartial?: boolean;
+  passiveSelect?: boolean;
+  fileSlot?: 'resume' | 'portrait';
   datePrecision?: 'year' | 'month' | 'day'; // probe 得到的日期面板粒度
   hasPresentOption?: boolean; // 结束时间是否有“至今”
+  /** 这一栏需要本人完成（日历、地区面板、上传、声明）时的说明；有它就不出填写计划 */
+  manualNote?: string;
   visible: boolean;
 }
 
 export type FillValue =
   | { t: 'text'; text: string }
-  | { t: 'option'; text: string; search?: string; match?: 'exact' | 'suffix'; accept?: string[] }
+  | { t: 'option'; text: string; search?: string; match?: 'exact' | 'suffix'; rankPercent?: number; accept?: string[] }
   | { t: 'remote-option'; query: string; accept: string[] }
   | { t: 'cascade'; path: string[] }
   /** 多选地区弹窗（期望城市）：逐个选择后点弹窗的“确定” */
@@ -106,12 +110,18 @@ export interface PlanItem {
   value?: FillValue; // 高置信时的写入值
   display?: string; // 值的显示文字
   candidates?: Candidate[]; // 中置信：用户必须选定
-  needsDetail?: 'day'; // 日期需要用户补充“日”
+  needsDetail?: 'day' | 'option';
   skipReason?: SkipReason;
   sensitivity: Sensitivity;
   longtext?: boolean;
   dependency?: boolean; // 会改变字段集合（学历等），先执行并重新扫描
   derived?: boolean;
+  /** 档案里这一项的纯文字（日期写成 2024-09-01），供本人在网页上自己填时复制。只在侧边栏使用，不发给网页。 */
+  copyText?: string;
+  /** 仅供扩展页对照，需单独确认。 */
+  conflict?: string;
+  /** copyText 在侧边栏上的显示（证件号等打码）；没有时直接显示 copyText */
+  copyLabel?: string;
   order: number;
   score?: number;
   kind: FieldDescriptor['kind'];
@@ -124,7 +134,8 @@ export interface ExecItem {
   kind: FieldDescriptor['kind'];
   value: FillValue;
   dependency?: boolean;
-  allowOverwrite?: boolean;
+  /** 仅在本人勾选覆盖后携带，写前必须与页面当前值相同。 */
+  expectedBefore?: string;
 }
 
 export type ExecStatus = 'ok' | 'failed' | 'skipped';

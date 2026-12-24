@@ -25,6 +25,10 @@ export function recordKeysFor(collection: RecordCollection, record: Record<strin
       return pick('company');
     case 'languages':
       return pick('certificate');
+    case 'studentLeadership':
+    case 'socialPractice':
+      // 同一个组织可能任过几个职务，两个都对上才算已有
+      return [...pick('organization'), ...pick('role')];
     default:
       return pick('name');
   }

@@ -1,5 +1,6 @@
 // 扩展内部消息。所有消息带 type 与 version，接收方做结构校验，不符合的直接丢弃。
 import type { ExecItem, ExecResult, FieldDescriptor, ProbeResult } from './plan/types';
+import type { SerialHints } from './platform-hints';
 
 export const MSG_VERSION = 1;
 
@@ -19,21 +20,24 @@ export interface SectionInfoMsg {
 
 export type Request =
   | { type: 'rc/ping'; version: 1 }
-  | { type: 'rc/scan'; version: 1; adapterId: string; sectionKey?: string }
+  /** hints：定制适配器带的页面结构提示（content/platform），页面收到后再校验一次 */
+  | { type: 'rc/scan'; version: 1; adapterId: string; sectionKey?: string; hints?: SerialHints }
+  | { type: 'rc/attach'; version: 1; key: string; name: string; mime: string; data: string }
+  | { type: 'rc/read-fields'; version: 1; keys: string[]; /** 只问填没填：有内容返回 '1'，空返回 '' */ presence?: boolean }
   | { type: 'rc/probe'; version: 1; keys: string[] }
   | { type: 'rc/exec'; version: 1; runId: string; items: ExecItem[] }
   | { type: 'rc/undo'; version: 1; runId?: string }
-  | { type: 'rc/sections'; version: 1; adapterId: string }
   | { type: 'rc/saved-records'; version: 1; adapterId: string; sectionKey: string }
   | { type: 'rc/open-form'; version: 1; adapterId: string; sectionKey: string }
-  | { type: 'rc/highlight'; version: 1; marks: Array<{ key: string; state: 'high' | 'medium' | 'low' | 'skip' | 'none'; note?: string }> }
-  | { type: 'rc/clear-highlight'; version: 1 }
   | { type: 'rc/diagnose'; version: 1; adapterId: string }
   | { type: 'rc/scroll-to'; version: 1; adapterId: string; sectionKey: string }
-  | { type: 'rc/read-form'; version: 1; adapterId: string; sectionKey: string; keys: string[] };
+  /** 把网页滚到某个已扫描的字段并闪一下框，方便本人找到它 */
+  | { type: 'rc/locate'; version: 1; adapterId: string; fieldKey: string; /** 顺便把光标放进文字框（日期、下拉不放，免得弹层自己打开） */ focus?: boolean };
 
 export type Response =
-  | { ok: true; type: 'rc/ping'; version: number }
+  | { ok: true; type: 'rc/ping'; version: number; documentId: string }
+  | { ok: true; type: 'rc/attach' }
+  | { ok: true; type: 'rc/read-fields'; values: Record<string, string> }
   | {
       ok: true;
       type: 'rc/scan';
@@ -44,17 +48,19 @@ export type Response =
       frames?: { sameOrigin: number; crossOrigin: number };
       /** 通用识别：页面上像简历区块的标题（教育经历、工作经历…） */
       pageSections?: string[];
+      /** 识别到的招聘平台（content/platform）：名称、提示语、多条记录是否排在同一页 */
+      platform?: { id: string; name: string; notes: string[]; inlineGroups: boolean };
+      /** 通用识别：多条记录排在同一页（平台提示给的，或按结构推断的） */
+      inlineGroups?: boolean;
     }
   | { ok: true; type: 'rc/probe'; probes: ProbeResult[] }
   | { ok: true; type: 'rc/exec'; results: ExecResult[] }
   | { ok: true; type: 'rc/undo'; results: ExecResult[] }
-  | { ok: true; type: 'rc/sections'; sections: SectionInfoMsg[] }
   | { ok: true; type: 'rc/saved-records'; texts: string[] }
   | { ok: true; type: 'rc/open-form'; status: 'opened' | 'already-open' | 'unsaved-form' | 'no-button' | 'timeout' }
-  | { ok: true; type: 'rc/highlight' }
   | { ok: true; type: 'rc/diagnose'; report: unknown }
   | { ok: true; type: 'rc/scroll-to' }
-  | { ok: true; type: 'rc/read-form'; values: FieldValueMsg[] }
+  | { ok: true; type: 'rc/locate'; found: boolean }
   | { ok: false; error: string };
 
 /** 页面上某个控件当前显示的内容（只在用户点“保存”时读取，用于存回档案；只发给本扩展的侧边栏）。 */
@@ -81,17 +87,16 @@ export type PageEvent =
 const REQUEST_TYPES = new Set([
   'rc/ping',
   'rc/scan',
+  'rc/attach',
+  'rc/read-fields',
   'rc/probe',
   'rc/exec',
   'rc/undo',
-  'rc/sections',
   'rc/saved-records',
   'rc/open-form',
-  'rc/highlight',
-  'rc/clear-highlight',
   'rc/diagnose',
   'rc/scroll-to',
-  'rc/read-form',
+  'rc/locate',
 ]);
 
 const isStr = (v: unknown): v is string => typeof v === 'string';
@@ -104,21 +109,21 @@ export function isRequest(m: unknown): m is Request {
   if (!isStr(r.type) || !REQUEST_TYPES.has(r.type) || r.version !== MSG_VERSION) return false;
   switch (r.type) {
     case 'rc/scan':
-    case 'rc/sections':
     case 'rc/diagnose':
       return isStr(r.adapterId);
     case 'rc/saved-records':
     case 'rc/open-form':
     case 'rc/scroll-to':
       return isStr(r.adapterId) && isStr(r.sectionKey);
-    case 'rc/read-form':
-      return isStr(r.adapterId) && isStr(r.sectionKey) && isArr(r.keys) && r.keys.every(isStr);
+    case 'rc/locate':
+      return isStr(r.adapterId) && isStr(r.fieldKey);
+    case 'rc/attach':
+      return isStr(r.key) && isStr(r.name) && isStr(r.mime) && isStr(r.data);
+    case 'rc/read-fields':
     case 'rc/probe':
       return isArr(r.keys) && r.keys.every(isStr);
     case 'rc/exec':
       return isStr(r.runId) && isArr(r.items) && r.items.every((i) => i && typeof i === 'object' && isStr((i as ExecItem).fieldKey) && typeof (i as ExecItem).value === 'object');
-    case 'rc/highlight':
-      return isArr(r.marks);
     default:
       return true;
   }

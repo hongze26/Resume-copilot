@@ -8,11 +8,13 @@ export const nextFrame = () =>
     const fin = () => {
       if (!done) {
         done = true;
+        cancelAnimationFrame(frame);
+        clearTimeout(timer);
         r();
       }
     };
-    requestAnimationFrame(fin);
-    setTimeout(fin, 50);
+    const frame = requestAnimationFrame(fin);
+    const timer = setTimeout(fin, 50);
   });
 
 /** 两帧 + 指定毫秒，用于“失焦后不回滚”的核验。 */
@@ -20,6 +22,32 @@ export async function settle(ms = 150): Promise<void> {
   await nextFrame();
   await nextFrame();
   await sleep(ms);
+}
+
+/** 条件一成立就往下走，最多等 ms；返回条件最后是否成立。 */
+export async function until(ok: () => unknown, ms: number): Promise<boolean> {
+  const end = Date.now() + ms;
+  while (!ok()) {
+    if (Date.now() >= end) return false;
+    await nextFrame();
+  }
+  return true;
+}
+
+/**
+ * 写入后的核验：等 ok 成立并撑过约两帧，最多等 ms。
+ * 网站更晚才回滚的，由 exec.ts 在整批填完后统一再核一次。
+ */
+export async function settleUntil(ok: () => unknown, ms = 150): Promise<boolean> {
+  const end = Date.now() + ms;
+  await nextFrame();
+  await nextFrame();
+  for (;;) {
+    if (!(await until(ok, end - Date.now()))) return false;
+    await nextFrame();
+    await nextFrame();
+    if (ok()) return true;
+  }
 }
 
 export class TimeoutError extends Error {
@@ -58,18 +86,18 @@ export function waitFor<T>(fn: () => T | null | undefined | false, timeout = 500
   });
 }
 
-/** 等到 fn() 的返回值连续 stableMs 不变。 */
-export async function waitStable<T>(fn: () => T, stableMs = 300, timeout = 8000): Promise<T> {
+/** 等到 fn() 的返回值连续 stableMs 不变；quick 成立（如已出现唯一相等的选项）时只需稳定 50ms。 */
+export async function waitStable<T>(fn: () => T, stableMs = 300, timeout = 8000, quick?: () => boolean): Promise<T> {
   const start = Date.now();
   let last = JSON.stringify(fn());
   let lastChange = Date.now();
   while (Date.now() - start < timeout) {
-    await sleep(60);
+    await sleep(20);
     const cur = JSON.stringify(fn());
     if (cur !== last) {
       last = cur;
       lastChange = Date.now();
-    } else if (Date.now() - lastChange >= stableMs) {
+    } else if (Date.now() - lastChange >= (quick?.() ? 50 : stableMs)) {
       return fn();
     }
   }
@@ -90,9 +118,16 @@ export function isEl(n: unknown): n is HTMLElement {
   return !!n && (n as Node).nodeType === 1;
 }
 
+/** 富文本编辑框（Quill、wangEditor 一类）：contenteditable 的元素。 */
+export const EDITABLE_SEL = '[contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]';
+
+export function isEditable(el: Element): el is HTMLElement {
+  return !isTag(el, 'INPUT') && !isTag(el, 'TEXTAREA') && el.matches(EDITABLE_SEL);
+}
+
 export function isVisible(el: Element | null | undefined): boolean {
   if (!el || !(el as HTMLElement).isConnected) return false;
-  if ((el as HTMLElement).closest('.ant-form-item-hidden')) return false;
+  if (el.closest('.ant-form-item-hidden, [hidden], [inert]')) return false;
   const rects = el.getClientRects();
   if (rects.length === 0) return false;
   const st = (el.ownerDocument.defaultView ?? window).getComputedStyle(el as HTMLElement);
@@ -115,7 +150,7 @@ export async function waitOverlaysClosed(selector: string, hiddenClass: string, 
   while (Date.now() - start < ms) {
     const any = Array.from(document.querySelectorAll(selector)).some((d) => !d.classList.contains(hiddenClass) && isVisible(d));
     if (!any) return;
-    await sleep(40);
+    await nextFrame();
   }
 }
 
@@ -128,7 +163,12 @@ function center(el: Element) {
   return { clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
 }
 
-export function fireMouse(el: Element, type: string): void {
+export function fireMouse(el: Element, type: 'mouseenter' | 'mousemove' | 'mouseup' | 'mousedown' | 'click'): void {
+  if (type === 'click' || type === 'mousedown') assertSafeTarget(el);
+  dispatchMouse(el, type);
+}
+
+function dispatchMouse(el: Element, type: string): void {
   const init: MouseEventInit = { bubbles: true, cancelable: true, composed: true, button: 0, buttons: type.endsWith('down') ? 1 : 0, ...center(el) };
   const ev = type.startsWith('pointer') ? new PointerEvent(type, { ...init, pointerId: 1, pointerType: 'mouse', isPrimary: true }) : new MouseEvent(type, init);
   el.dispatchEvent(ev);
@@ -145,42 +185,53 @@ const FORBIDDEN_TEXT = /保\s*存|提\s*交|投\s*递|报\s*名|发\s*送|确\s*
 
 export class ForbiddenActionError extends Error {}
 
+export interface ClickOpts {
+  /** 允许“添加/编辑”这类展开表单的按钮 */
+  allowAddEdit?: boolean;
+  /** 整页包在一个 form 里的网站：调用方已确认按钮在区块标题栏里（和标题之间没有输入框），它是展开表单，不是保存记录 */
+  inTitleBar?: boolean;
+}
+
 /**
  * 永不自动提交：任何点击前检查目标。
  * 提交按钮、表单 submit、文字像“保存/提交/投递”的按钮一律拒绝。
  * allowAddEdit 只允许“添加/编辑”这类展开表单的按钮。
  */
-export function assertSafeTarget(el: Element, opts: { allowAddEdit?: boolean } = {}): void {
-  const btn = el.closest('button, a, [role="button"], input[type="submit"], input[type="button"]');
-  const target = (btn ?? el) as HTMLElement;
-  if (isTag(target, 'BUTTON') && target.type === 'submit') throw new ForbiddenActionError('拒绝点击提交按钮');
-  if (isTag(target, 'INPUT') && target.type === 'submit') throw new ForbiddenActionError('拒绝点击提交按钮');
-  if (btn) {
-    const t = text(btn) || (btn as HTMLInputElement).value || '';
-    if (FORBIDDEN_TEXT.test(t)) throw new ForbiddenActionError(`拒绝点击“${t.slice(0, 10)}”按钮`);
-    // 表单里的主按钮“添 加”就是保存这条记录（智联校园等）；展开表单的“添加”在区块标题栏，不在表单里
-    if (btn.closest('form') && /^(添\s*加|新\s*增|确\s*定)$/.test(t.trim()) && /primary/.test(String(btn.className))) {
-      throw new ForbiddenActionError(`拒绝点击表单里的“${t.trim()}”按钮（相当于保存）`);
-    }
-    if (!opts.allowAddEdit && /^(添\s*加|编\s*辑|新\s*增|删\s*除|取\s*消)$/.test(t.replace(/^[^一-龥A-Za-z]+/, ''))) {
-      throw new ForbiddenActionError(`执行填写时不点击“${t}”`);
-    }
+export function assertSafeTarget(el: Element, opts: ClickOpts = {}): void {
+  const btn = el.closest('button, a, [role="button"], input:is([type=submit],[type=button],[type=image]), .btn');
+  const target = btn ?? el;
+  if ((isTag(target, 'BUTTON') && target.type === 'submit') ||
+      (isTag(target, 'INPUT') && /^(submit|image)$/.test(target.type))) throw new ForbiddenActionError('拒绝点击提交按钮');
+  if (target === el.ownerDocument.body) return;
+  const labels = [text(target), target.getAttribute('aria-label'), target.getAttribute('title')];
+  if (btn && isTag(btn, 'INPUT')) labels.push(btn.value);
+  for (const label of labels) {
+    if (!label) continue;
+    const t = label.replace(/\s/g, '').replace(/^[+＋]/, '');
+    if (FORBIDDEN_TEXT.test(t)) throw new ForbiddenActionError('拒绝点击保存或提交按钮');
+    // 只有独立的选择器可以确认选项，表单操作区的“确定”可能直接保存记录。
+    const picker = btn?.matches('button[type=button].s-cascader__footer-button, .ant-picker-ok button[type=button]') &&
+      btn.closest('.s-dialog__overlay .s-cascader, .ant-picker-dropdown') && !btn.closest('form');
+    if (/^(确定|确认|完成)$/.test(t) && !picker) throw new ForbiddenActionError('拒绝点击确认按钮');
+    if (/^(添加|新增|增加|编辑|修改)(一条|记录|经历|信息|资料)?$/.test(t) &&
+        (!opts.allowAddEdit || (!opts.inTitleBar && target.closest('form, [role=form], .btn-box')))) throw new ForbiddenActionError('拒绝点击可能保存记录的按钮');
+    if (/^(删除|取消)$/.test(t)) throw new ForbiddenActionError('拒绝删除或取消');
   }
 }
 
 /** 模拟一次完整的用户点击（含 pointer/mouse 事件）。 */
-export function safeClick(el: Element, opts: { allowAddEdit?: boolean } = {}): void {
+export function safeClick(el: Element, opts: ClickOpts = {}): void {
   assertSafeTarget(el, opts);
-  for (const t of ['pointerover', 'mouseover', 'pointerdown', 'mousedown']) fireMouse(el, t);
+  for (const t of ['pointerover', 'mouseover', 'pointerdown', 'mousedown']) dispatchMouse(el, t);
   (el as HTMLElement).focus?.({ preventScroll: true });
-  for (const t of ['pointerup', 'mouseup', 'click']) fireMouse(el, t);
+  for (const t of ['pointerup', 'mouseup', 'click']) dispatchMouse(el, t);
 }
 
 /** 只派发 mousedown（antd Select 用 mousedown 打开）。 */
 export function safeMouseDown(el: Element): void {
   assertSafeTarget(el);
-  fireMouse(el, 'pointerdown');
-  fireMouse(el, 'mousedown');
+  dispatchMouse(el, 'pointerdown');
+  dispatchMouse(el, 'mousedown');
 }
 
 // ---------------- 受控输入写值 ----------------
@@ -199,18 +250,26 @@ export function setNativeValue(el: HTMLInputElement | HTMLTextAreaElement, value
 export function focusEl(el: HTMLElement): void {
   // 点侧边栏“填写”时焦点在侧边栏，网页本身没有焦点：此时 el.focus() 不会触发 focus 事件，
   // 靠聚焦打开的控件（智联“技能类型”弹窗）就不会响应，要等本人点回网页才弹出。没有触发时补发一次。
-  let fired = false;
-  const on = () => (fired = true);
-  el.addEventListener('focus', on, { once: true });
-  el.focus({ preventScroll: true });
-  el.removeEventListener('focus', on);
-  if (!fired) el.dispatchEvent(new FocusEvent('focus'));
-  el.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+  focusEvents(el, 'focus', 'focusin', () => el.focus({ preventScroll: true }));
 }
 
 export function blurEl(el: HTMLElement): void {
-  el.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
-  el.blur();
+  focusEvents(el, 'blur', 'focusout', () => el.blur());
+}
+
+function focusEvents(el: HTMLElement, direct: string, bubble: string, action: () => void): void {
+  const seen = new Set<string>();
+  const record = (e: Event) => { seen.add(e.type); };
+  el.addEventListener(direct, record);
+  el.addEventListener(bubble, record);
+  try {
+    action();
+    if (!seen.has(direct)) el.dispatchEvent(new FocusEvent(direct));
+    if (!seen.has(bubble)) el.dispatchEvent(new FocusEvent(bubble, { bubbles: true }));
+  } finally {
+    el.removeEventListener(direct, record);
+    el.removeEventListener(bubble, record);
+  }
 }
 
 export function scrollIntoViewIfNeeded(el: Element): void {

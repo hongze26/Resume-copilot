@@ -35,7 +35,7 @@ await build({ ...common, entryPoints: { background: 'src/background/index.ts' },
 // 扩展页面：ESM + 代码分割，PDF.js / mammoth 按需加载
 await build({
   ...common,
-  entryPoints: { panel: 'src/pages/panel/panel.ts', profile: 'src/pages/profile/profile.ts' },
+  entryPoints: { panel: 'src/pages/panel/panel.ts', profile: 'src/pages/profile/profile.ts', practice: 'src/pages/profile/practice.ts' },
   outdir: outDir,
   format: 'esm',
   splitting: true,
@@ -45,7 +45,7 @@ await build({
 });
 
 // 静态文件
-for (const f of ['pages/panel/panel.html', 'pages/panel/panel.css', 'pages/profile/profile.html', 'pages/profile/profile.css', 'pages/shared/shared.css']) {
+for (const f of ['pages/panel/panel.html', 'pages/panel/panel.css', 'pages/profile/profile.html', 'pages/profile/practice.html', 'pages/profile/profile.css', 'pages/shared/shared.css']) {
   cpSync(`src/${f}`, `${outDir}/${f.split('/').pop()}`);
 }
 cpSync('src/icons', `${outDir}/icons`, { recursive: true });

@@ -206,8 +206,8 @@ export function proposeWriteback(profile: Profile, values: PageFieldValue[], ctx
   const fields = values.filter((v) => !v.disabled && v.kind !== 'upload' && v.kind !== 'checkbox');
   // 借用填写计划的字段识别（适配器字典优先），只取它判断出的档案路径
   const plan = buildPlan(
-    fields.map((f) => ({ ...f, isEmpty: false, visible: true })),
-    { profile, adapter: ctx.adapter, collection: ctx.collection, record: ctx.record ?? (ctx.collection === 'single' ? undefined : { id: '__page__' }), allowOverwrite: true },
+    fields.map((f) => ({ ...f, isEmpty: true, visible: true })),
+    { profile, adapter: ctx.adapter, collection: ctx.collection, record: ctx.record ?? (ctx.collection === 'single' ? undefined : { id: '__page__' }) },
   );
   const byKey = new Map(fields.map((f) => [f.key, f]));
   const out: WritebackItem[] = [];
@@ -270,7 +270,7 @@ export function proposeWriteback(profile: Profile, values: PageFieldValue[], ctx
     if (!rule) continue;
     const field = m[2];
     // 派生值（是否涉及该段学历、是否海外）由档案推出，不存回
-    if (field === 'hasLevel' || field === 'isOverseas' || field in pageRecord) continue;
+    if (field === 'hasLevel' || field === 'isOverseas' || field === 'mainCourses' || field in pageRecord) continue;
     if (field === 'period') {
       const parts = f.text.split(/\s*(?:~|～|至|—|–|-{1,2}(?=\s*\d{4}))\s*/).filter(Boolean);
       const s = parts[0] ? parseDate(parts[0]) : null;
@@ -386,7 +386,7 @@ export function applyWriteback(profile: Profile, items: WritebackItem[], now = n
         break;
     }
   }
-  p.meta = { ...p.meta, updatedAt: now.toISOString() };
+  p.meta = { ...p.meta, reviewedAt: null, updatedAt: now.toISOString() };
   const issues = validateProfile(p);
   if (issues.length) throw new Error(`写回后档案格式不正确：${issues.slice(0, 3).map((i) => `${i.path} ${i.message}`).join('；')}`);
   return p;

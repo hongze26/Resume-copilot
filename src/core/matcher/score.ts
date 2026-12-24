@@ -53,12 +53,14 @@ export function kindCompatible(vt: ValueType, kind: ControlKind): boolean {
       return choice || kind === 'cascader';
     case 'certificate':
       return kind === 'cascader' || kind === 'custom-popup' || choice || textual;
+    case 'salary':
+      return textual || kind === 'number' || choice;
     case 'regions':
-      return kind === 'cascader' || kind === 'custom-popup' || textual;
+      return choice || kind === 'cascader' || kind === 'custom-popup' || textual;
     case 'skill':
       return kind === 'custom-popup' || choice || textual;
     case 'school':
-      return kind === 'remote-select' || kind === 'select' || textual;
+      return choice || textual;
     case 'has-level':
       return kind === 'radio-button' || kind === 'radio' || choice;
     case 'manual':

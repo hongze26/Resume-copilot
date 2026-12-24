@@ -3,7 +3,7 @@ import { test as base, chromium, expect, type BrowserContext, type Page, type Re
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 
-export const FIXTURE = 'http://127.0.0.1:4173';
+export const FIXTURE = `http://127.0.0.1:${process.env.FIXTURE_PORT ?? 4173}`;
 
 type Fixtures = {
   context: BrowserContext;
@@ -26,8 +26,39 @@ export const test = base.extend<Fixtures>({
       args: [`--disable-extensions-except=${ext}`, `--load-extension=${ext}`],
     });
     context.on('request', (r) => requests.push(r));
-    await use(context);
-    await context.close();
+    const errors: string[] = [];
+    const violations: string[] = [];
+    context.on('page', (p) => {
+      p.on('pageerror', (error) => errors.push(error.message));
+      p.on('console', (msg) => {
+        if (msg.type() === 'error' && msg.location().url.startsWith('chrome-extension://')) errors.push(msg.text());
+      });
+    });
+    await context.exposeBinding('reportUnsafeAction', (_source, action: string) => { violations.push(action); });
+    await context.addInitScript(() => {
+      if (!/^https?:$/.test(location.protocol)) return;
+      const report = (window as unknown as { reportUnsafeAction(action: string): void }).reportUnsafeAction;
+      document.addEventListener('click', (event) => {
+        if (event.isTrusted || !(event.target instanceof Element)) return;
+        const button = event.target.closest('button, [role=button], input[type=submit], input[type=button], a');
+        if (!button || button.closest('.s-cascader__footer, .ant-picker-ok')) return;
+        // 夹具里区块标题栏的“添加”只展开一份新记录；表单末尾的“添加”才是保存
+        const titleBar = '[class^="blockTitle-"], .fm-head';
+        const label = (button.getAttribute('aria-label') || button.textContent || button.getAttribute('value') || '').replace(/\s/g, '');
+        if (/保存|提交|投递|报名|save|submit|apply/i.test(label) || (button.closest('form, [role=form], .btn-box') && !(label === '添加' && button.closest(titleBar)) && /^(添加|新增|确定)$/.test(label))) report('save');
+      }, true);
+      document.addEventListener('submit', (event) => {
+        if (!event.isTrusted || !navigator.userActivation.isActive) report('submit');
+      }, true);
+    });
+    try {
+      await use(context);
+      expect(violations.filter((v) => v === 'save'), '扩展点击保存').toHaveLength(0);
+      expect(violations.filter((v) => v === 'submit'), '扩展触发表单提交').toHaveLength(0);
+      expect(errors, '未捕获异常及扩展控制台报错').toEqual([]);
+    } finally {
+      await context.close();
+    }
   },
   extensionId: async ({ context }, use) => {
     let [sw] = context.serviceWorkers();

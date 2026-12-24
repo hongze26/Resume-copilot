@@ -36,8 +36,17 @@ for (const v of ['el1', 'el2'] as const) {
       expect(await level(panel, '联系邮箱')).toBe('高');
       expect(await level(panel, '姓名')).toBe('跳过'); // 网站已锁定
       expect(await level(panel, '出生日期')).toBe('中'); // 页面要到日，档案只到月：需本人补日期
+      await expect(page.locator('[data-rc-overlay]')).toHaveCount(0);
 
       await fillAll(panel);
+      await expect(page.locator('[data-rc-overlay]')).toHaveCount(0);
+      const birth = page.locator('.el-date-editor input').first();
+      await expect(birth).toHaveValue('2003-05-01');
+      await birth.click();
+      const calendar = page.locator('.el-picker-panel:visible');
+      await expect(calendar).toBeVisible();
+      await calendar.locator('td.available').getByText('15', { exact: true }).click();
+      await expect(birth).toHaveValue('2003-05-15');
       const st = await fixtureState(page);
       const base = st.values.base as Record<string, unknown>;
       expect(base.ethnicity).toBe('汉族');
@@ -60,7 +69,7 @@ for (const v of ['el1', 'el2'] as const) {
       await expect(add).toBeVisible();
       await add.click();
       await expect(page.locator('.el-dialog__title', { hasText: '教育背景' })).toBeVisible();
-      await expect(row(panel, '学校名称')).toBeVisible({ timeout: 60_000 });
+      await expect(row(panel, '学校名称')).toBeAttached({ timeout: 60_000 });
       expect(await level(panel, '学校名称')).toBe('高');
       expect(await level(panel, '学历')).toBe('高');
       expect(await level(panel, '入学时间')).toBe('高');

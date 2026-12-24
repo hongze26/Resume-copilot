@@ -13,7 +13,7 @@ import { extractDate, sameDate, type DateParts } from '../../core/normalize/date
 import { regionKey } from '../../core/normalize/region';
 import { norm } from '../../core/normalize/text';
 import type { FillValue, ProbeResult } from '../../core/plan/types';
-import { blurEl, fireKey, fireMouse, focusEl, isLeaving, isVisible, safeClick, setNativeValue, settle, sleep, text, waitFor, waitStable } from '../dom';
+import { blurEl, fireKey, fireMouse, focusEl, isLeaving, isVisible, safeClick, nextFrame, setNativeValue, settle, settleUntil, sleep, text, until, waitFor, waitStable } from '../dom';
 import { fail, fillCheckbox, fillNativeRadio, fillNativeSelect, fillText, inputOf, OK, snapshotNative, type DriverResult } from './common';
 
 /** Element 控件根元素（扫描阶段登记的元素）。 */
@@ -45,19 +45,13 @@ function nearest(el: Element, list: Element[]): Element | null {
 export async function closeElementOverlays(doc: Document = document): Promise<void> {
   for (let i = 0; i < 3 && shown(doc, OVERLAY_SEL).length > 0; i++) {
     const active = doc.activeElement instanceof Element ? doc.activeElement : doc.body;
-    fireKey(active, 'Escape');
+    if (!active.closest('.el-dialog, [role=dialog]')) fireKey(active, 'Escape');
     fireMouse(doc.body, 'mousedown');
     fireMouse(doc.body, 'mouseup');
-    await sleep(120);
+    await until(() => shown(doc, OVERLAY_SEL).length === 0, 120);
   }
   const start = Date.now();
-  while (Date.now() - start < 600 && Array.from(doc.querySelectorAll(OVERLAY_SEL)).some((d) => isVisible(d))) await sleep(40);
-}
-
-function focusInput(input: HTMLInputElement): void {
-  focusEl(input);
-  // 侧边栏获得焦点时页面窗口不在前台，focus() 不一定派发事件；补派一次（Vue 只会把下拉设为“打开”，可重复）
-  input.dispatchEvent(new FocusEvent('focus'));
+  while (Date.now() - start < 600 && Array.from(doc.querySelectorAll(OVERLAY_SEL)).some((d) => isVisible(d))) await nextFrame();
 }
 
 // ---------------- 下拉 Select ----------------
@@ -92,7 +86,7 @@ async function openSelect(el: Element): Promise<Element> {
   if (el.classList.contains('is-disabled') || input?.disabled) throw new Error('locked');
   await closeElementOverlays(el.ownerDocument);
   // 1.x：输入框 focus 即打开；2.x：focus 只对可搜索下拉生效，其余要点击外层
-  if (input) focusInput(input);
+  if (input) focusEl(input);
   let dd = await waitFor(() => selectDropdown(el), 400, '下拉框展开').catch(() => null);
   if (!dd) {
     safeClick(el.querySelector('.el-select__wrapper, .el-input') ?? el);
@@ -130,7 +124,6 @@ async function fillSelect(el: Element, v: Extract<FillValue, { t: 'option' }> | 
     return (e as Error).message === 'locked' ? fail('locked') : fail('timeout', '下拉框没有展开');
   }
   try {
-    await waitStable(() => optionItems(dd).map(text), 150, 2000).catch(() => undefined);
     const accept = [v.text, ...(v.accept ?? [])].map(norm);
     const matchFn = (o: string) => {
       const on = norm(o);
@@ -140,6 +133,7 @@ async function fillSelect(el: Element, v: Extract<FillValue, { t: 'option' }> | 
       }
       return accept.includes(on);
     };
+    await waitStable(() => optionItems(dd).map(text), 150, 2000, () => optionItems(dd).filter((o) => matchFn(text(o))).length === 1).catch(() => undefined);
     let items = optionItems(dd);
     let hits = items.filter((o) => matchFn(text(o)));
     if (hits.length === 0 && v.search) {
@@ -155,14 +149,14 @@ async function fillSelect(el: Element, v: Extract<FillValue, { t: 'option' }> | 
     }
     const want = text(hits[0]);
     safeClick(hits[0]);
-    await settle(200);
+    const matches = () => norm(selectedText(el)) === norm(want);
+    await settleUntil(matches, 200);
     if (selectDropdown(el)) await closeSelectEl(el);
     else {
       const input = selectInput(el);
       if (input) blurEl(input);
     }
-    await settle(100);
-    return norm(selectedText(el)).includes(norm(want)) ? OK : fail('verify-failed', '选择后显示与目标不一致');
+    return (await settleUntil(matches)) ? OK : fail('verify-failed', '选择后显示与目标不一致');
   } catch (e) {
     await closeSelectEl(el);
     throw e;
@@ -275,20 +269,20 @@ function pickerPanel(doc: Document): Element | null {
 
 /** 聚焦 → 等面板挂载 → 写入文字 → change。不收起面板（区间要连续写两个框）。 */
 async function typeInto(input: HTMLInputElement, value: string): Promise<void> {
-  focusInput(input);
+  focusEl(input);
   await waitFor(() => pickerPanel(input.ownerDocument), 800, '日期面板展开').catch(() => undefined);
   await sleep(60);
   setNativeValue(input, value);
   input.dispatchEvent(new Event('change', { bubbles: true }));
-  await sleep(120);
+  await sleep(40);
 }
 
-async function finishTyping(input: HTMLInputElement): Promise<void> {
+async function finishTyping(input: HTMLInputElement, matches: () => boolean): Promise<boolean> {
   fireKey(input, 'Escape');
-  await sleep(120);
+  await until(() => !pickerPanel(input.ownerDocument), 120);
   if (pickerPanel(input.ownerDocument)) await closeElementOverlays(input.ownerDocument);
   blurEl(input);
-  await settle(120);
+  return settleUntil(matches, 120);
 }
 
 function matchesShown(value: string, target: DateParts, precision: 'year' | 'month' | 'day' | undefined): boolean {
@@ -324,7 +318,8 @@ async function pickYear(panel: Element, y: number): Promise<boolean> {
     if (hit) {
       if (cellDisabled(hit)) return false;
       clickCell(hit);
-      await sleep(150);
+      await nextFrame();
+      await nextFrame();
       return true;
     }
     const btn = panel.querySelector(y < Math.min(...years) ? '.el-date-picker__prev-btn.el-icon-d-arrow-left, .el-icon-d-arrow-left' : '.el-date-picker__next-btn.el-icon-d-arrow-right, .el-icon-d-arrow-right');
@@ -340,7 +335,8 @@ async function pickMonth(panel: Element, m: number): Promise<boolean> {
   const cells = monthCells(panel);
   if (cells.length !== 12 || cellDisabled(cells[m - 1])) return false;
   clickCell(cells[m - 1]);
-  await sleep(150);
+  await nextFrame();
+  await nextFrame();
   return true;
 }
 
@@ -352,7 +348,6 @@ async function pickDay(panel: Element, d: number): Promise<boolean> {
   );
   if (!cell) return false;
   clickCell(cell);
-  await sleep(150);
   return true;
 }
 
@@ -365,7 +360,7 @@ async function pickDateOnPanel(el: Element, input: HTMLInputElement, target: Dat
     (await pickYear(panel, target.y)) &&
     (p === 'year' || (await pickMonth(panel, target.m!))) &&
     (p !== 'day' || (await pickDay(panel, target.d!)));
-  await settle(150);
+  if (ok) await settleUntil(() => matchesShown(input.value, target, p));
   if (pickerPanel(el.ownerDocument)) await closeElementOverlays(el.ownerDocument);
   if (!ok) return fail('verify-failed', '没能在日期面板上选中目标日期（可能不在可选范围内）');
   return matchesShown(input.value, target, p) ? OK : fail('verify-failed', `日期没有被网站接受（页面显示“${input.value || '空'}”）`);
@@ -374,7 +369,7 @@ async function pickDateOnPanel(el: Element, input: HTMLInputElement, target: Dat
 /** 打开只读日期框的面板（focus，不行再点击）。 */
 async function openDatePanel(el: Element, input: HTMLInputElement): Promise<Element | null> {
   await closeElementOverlays(el.ownerDocument);
-  focusInput(input);
+  focusEl(input);
   let panel = await waitFor(() => pickerPanel(el.ownerDocument), 600, '日期面板展开').catch(() => null);
   if (!panel) {
     safeClick(input);
@@ -433,8 +428,7 @@ async function fillDate(el: Element, target: DateParts | 'present'): Promise<Dri
   await closeElementOverlays(el.ownerDocument);
   for (const s of tries) {
     await typeInto(input, s);
-    await finishTyping(input);
-    if (matchesShown(input.value, target, precision)) return OK;
+    if (await finishTyping(input, () => matchesShown(input.value, target, precision))) return OK;
   }
   return fail('verify-failed', `日期没有被网站接受（页面显示“${input.value || '空'}”）`);
 }
@@ -453,8 +447,7 @@ async function fillDateRange(el: Element, start: DateParts, end: DateParts | 'pr
     for (let k = 0; k < Math.min(s.length, e.length); k++) {
       await typeInto(inputs[0], s[k]);
       await typeInto(inputs[1], e[k]);
-      await finishTyping(inputs[1]);
-      if (matchesShown(inputs[0].value, start, precision) && matchesShown(inputs[1].value, end, precision)) return OK;
+      if (await finishTyping(inputs[1], () => matchesShown(inputs[0].value, start, precision) && matchesShown(inputs[1].value, end, precision))) return OK;
     }
     return fail('verify-failed', '起止日期没有被网站接受');
   }
@@ -465,9 +458,11 @@ async function fillDateRange(el: Element, start: DateParts, end: DateParts | 'pr
   if (input.readOnly) return fail('not-supported', '这个日期框不允许键入，请在页面上手动选择');
   for (let k = 0; k < Math.min(s.length, e.length); k++) {
     await typeInto(input, `${s[k]} - ${e[k]}`);
-    await finishTyping(input);
-    const [a, b] = input.value.split(/\s+[-~至]\s+/);
-    if (a && b && matchesShown(a, start, precision) && matchesShown(b, end, precision)) return OK;
+    const matches = () => {
+      const [a, b] = input.value.split(/\s+[-~至]\s+/);
+      return !!a && !!b && matchesShown(a, start, precision) && matchesShown(b, end, precision);
+    };
+    if (await finishTyping(input, matches)) return OK;
   }
   return fail('verify-failed', '起止日期没有被网站接受');
 }
@@ -482,7 +477,7 @@ export async function fillAutocomplete(el: Element, value: string): Promise<Driv
   const input = inputOf(el) as HTMLInputElement | null;
   if (!input) return fail('not-supported', '找不到输入框');
   if (input.disabled) return fail('locked');
-  focusInput(input);
+  focusEl(input);
   setNativeValue(input, value);
   const doc = el.ownerDocument;
   const items = () =>
@@ -491,9 +486,10 @@ export async function fillAutocomplete(el: Element, value: string): Promise<Driv
       .flatMap((d) => Array.from(d.querySelectorAll('li')))
       .filter((li) => isVisible(li) && !li.classList.contains('is-loading'));
   // 网站对输入做了防抖（约 300ms）再请求候选：先等候选出现，再等它稳定
-  await waitFor(() => (items().length ? true : null), 2500, '候选出现').catch(() => undefined);
+  await waitFor(() => items().some((li) => norm(text(li)) === norm(value)), 4500, '同名候选').catch(() => undefined);
   const list = await waitStable(() => items().map(text), 250, 2500).catch(() => undefined);
-  const hit = items().find((li) => norm(text(li)) === norm(value));
+  const hits = items().filter((li) => norm(text(li)) === norm(value));
+  const hit = list && hits.length === 1 ? hits[0] : undefined;
   if (hit) {
     safeClick(hit);
     await settle(250);
@@ -504,6 +500,7 @@ export async function fillAutocomplete(el: Element, value: string): Promise<Driv
   blurEl(input);
   await settle(150);
   if (norm(input.value) !== norm(value)) return fail('verify-failed', `页面显示“${input.value || '空'}”`);
+  if (hits.length > 1) return fail('no-option', '多个同名候选，请在网页上核对');
   if (!hit) return { ok: true, detail: list && list.length ? '候选里没有名称完全一致的项，已保留输入的全称' : '没有出现候选，已保留输入的全称' };
   return OK;
 }
@@ -522,8 +519,7 @@ async function fillRadioGroup(el: Element, target: string, accept?: string[]): P
   const o = hits[0];
   if (o.classList.contains('is-disabled')) return fail('locked');
   safeClick(o.querySelector('input') ?? o);
-  await settle();
-  return o.classList.contains('is-checked') ? OK : fail('verify-failed');
+  return (await settleUntil(() => o.classList.contains('is-checked'))) ? OK : fail('verify-failed');
 }
 
 // ---------------- 入口 ----------------
@@ -593,8 +589,7 @@ export async function clearElement(el: Element, kind: string): Promise<boolean> 
     const input = inputOf(el) as HTMLInputElement | null;
     if (!input || input.readOnly) return false;
     await typeInto(input, '');
-    await finishTyping(input);
-    return input.value === '';
+    return finishTyping(input, () => input.value === '');
   }
   return false;
 }

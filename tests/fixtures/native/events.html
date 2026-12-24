@@ -1,0 +1,47 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>表单重画与延迟联想</title>
+<h2>基本信息</h2>
+<form>
+  <label for="name">姓名</label><input id="name">
+  <label for="mail">电子邮箱</label><input id="mail">
+  <div role="combobox" tabindex="0" aria-label="性别" aria-controls="gender"></div>
+  <div id="gender" role="listbox" hidden><div role="option">女</div></div>
+  <button type="button" aria-label="确 定"><span>✓</span></button>
+</form>
+<h2>教育背景</h2>
+<div class="search-select"><input aria-label="学校名称" role="combobox" aria-autocomplete="list" aria-controls="schools"></div>
+<div id="schools" role="listbox" hidden></div>
+<iframe title="联系方式" srcdoc="<form><label for='post'>邮编</label><input id='post' oninput='this.form.requestSubmit()'></form>"></iframe>
+<script>
+  const fx = window.__fixture = {saveClicks: 0, submitEvents: 0, picked: '', focus: 0};
+  document.querySelector('button').onclick = () => fx.saveClicks++;
+  document.querySelector('form').onsubmit = e => { e.preventDefault(); fx.submitEvents++; };
+  const nameInput = document.getElementById('name');
+  nameInput.addEventListener('focusin', () => fx.focus++);
+  nameInput.onchange = () => {
+    nameInput.form.requestSubmit();
+    const fresh = nameInput.cloneNode();
+    fresh.value = '';
+    nameInput.replaceWith(fresh);
+    mail.replaceWith(mail.cloneNode());
+  };
+  const combo = document.querySelector('div[role=combobox]');
+  combo.onclick = () => gender.hidden = false;
+  gender.firstChild.onclick = () => { combo.textContent = '女'; gender.hidden = true; };
+  const input = document.querySelector('.search-select input');
+  input.onkeyup = () => {
+    schools.hidden = false;
+    schools.innerHTML = '<div role="option">旧的搜索结果</div>';
+    setTimeout(() => {
+      schools.innerHTML = '<div role="option">示例财经大学</div>';
+      schools.firstChild.onclick = () => {
+        fx.picked = input.value = schools.textContent;
+        schools.hidden = true;
+      };
+    }, 850);
+  };
+  document.querySelector('iframe').onload = function () {
+    this.contentDocument.onsubmit = e => { e.preventDefault(); fx.submitEvents++; };
+  };
+</script>
