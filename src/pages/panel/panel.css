@@ -464,3 +464,9 @@ details.collapsible > summary {
   font-size: 12.5px;
   margin-top: 4px;
 }
+
+.page-submit { position: sticky; bottom: 0; padding: 10px 0; background: var(--bg, #f6f8fc); z-index: 2; }
+.page-submit button { width: 100%; min-height: 40px; }
+.conflict { padding: 8px; background: #fff7e6; border-radius: 6px; overflow-wrap: anywhere; }
+.conflict .row-value { display: inline; }
+.replace-label { display: block; color: #965100; font-size: 12px; }

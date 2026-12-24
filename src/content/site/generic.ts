@@ -10,7 +10,7 @@
 // 区块键在同一页面上稳定（t:标题 / page:标题 / dlg:标题），侧边栏据此跨多次扫描保持计划与记录绑定。
 import { guessSection, isResumeSectionTitle, sectionCore } from '../../core/matcher/sections';
 import { norm } from '../../core/normalize/text';
-import { isVisible, safeClick, text, waitFor } from '../dom';
+import { EDITABLE_SEL, isVisible, safeClick, text, waitFor } from '../dom';
 import { hintsFor, matchesSafe, q } from '../platform';
 import { isRadioGroupLegend, labelOf, readableDocuments } from '../scan';
 import type { FormContainer, SectionHandle, SiteDom } from './types';
@@ -21,9 +21,9 @@ const HEADING_SEL = 'h1, h2, h3, h4, legend, .section-title, [class*="section-ti
 const NOT_HEADING =
   'label, option, select, button, a, th, [class*="label"], [class*="dropdown"], [data-rc-overlay], nav, [role="navigation"], [role="tab"], [role="menu"], [role="menubar"], [role="menuitem"], .el-menu, .ant-menu, .ivu-menu, .arco-menu, [class*="menu-item"], [class*="menuItem"], [class*="catalog"], [class*="anchor"], .el-select-dropdown, .el-cascader-menus, .el-picker-panel';
 
-const DIALOG_SEL = '.el-dialog, .ant-modal, .ivu-modal, .arco-modal, .n-modal, .layui-layer, .modal-dialog, [role="dialog"], [aria-modal="true"]';
+const DIALOG_SEL = 'dialog[open], .el-dialog, .ant-modal, .ivu-modal, .arco-modal, .n-modal, .layui-layer, .modal-dialog, [role="dialog"], [aria-modal="true"]';
 const DIALOG_TITLE_SEL = '.el-dialog__title, .ant-modal-title, .ivu-modal-header-inner, .arco-modal-title, .n-card-header__main, .layui-layer-title, .modal-title, [class*="dialog__title"], [class*="dialog-title"], [class*="modal-title"]';
-const CONTROL_SEL = 'input:not([type=hidden]):not([type=password]), textarea, select, .el-select, .ant-select';
+const CONTROL_SEL = `input:not([type=hidden]):not([type=password]), textarea, select, .el-select, .ant-select, [role=combobox], ${EDITABLE_SEL}`;
 
 /** 导航里表示“当前页”的高亮项（vue-router、Element/antd 菜单、常见 active 类）。 */
 const ACTIVE_NAV = '.router-link-exact-active, .router-link-active, .is-active, .active, .current, .selected, [aria-current="page"], .ant-menu-item-selected, .ivu-menu-item-active';
@@ -161,7 +161,7 @@ interface Layout {
 let cached: { at: number; value: Layout } | undefined;
 
 function layout(): Layout {
-  if (cached && Date.now() - cached.at < 150) return cached.value;
+  if (cached && cached.value.sections.every((s) => s.el.isConnected) && Date.now() - cached.at < 150) return cached.value;
   const value = computeLayout();
   cached = { at: Date.now(), value };
   return value;
@@ -205,11 +205,22 @@ function inRange(section: SectionHandle, sections: SectionHandle[]): (e: Element
 /** 去掉按钮文字前的图标字符（“+ 添加”“✎编辑”）。 */
 const buttonWord = (b: Element) => text(b).replace(/^[^一-龥A-Za-z+＋]+/, '');
 
+/**
+ * 按钮在区块的标题栏里：装着标题和按钮的最小一层里没有输入框。
+ * 有的网站把整页包在一个 form 里，标题旁的“添加”是展开新记录；表单末尾的“添加”是保存这条记录，和标题之间隔着输入框。
+ */
+function inTitleBar(b: Element, heading: Element): boolean {
+  if (heading === heading.ownerDocument.body) return false;
+  let box: Element | null = heading;
+  while (box && !box.contains(b)) box = box.parentElement;
+  return !!box && !box.querySelector(CONTROL_SEL);
+}
+
 /** 区块范围内文字匹配的按钮（整页区块取全页唯一的一个）。 */
 function buttonFor(section: SectionHandle, sections: SectionHandle[], word: RegExp): HTMLElement | undefined {
   const doc = section.el.ownerDocument;
   const cands = Array.from(doc.querySelectorAll<HTMLElement>('button, a, [role="button"], .el-button, [class*="btn"], [class*="add"], [class*="edit"]')).filter(
-    (b) => word.test(buttonWord(b)) && isVisible(b) && !b.closest(DIALOG_SEL) && !b.closest('nav, .el-menu, .ant-menu') && !b.parentElement?.closest('button, a, [role="button"]'),
+    (b) => word.test(buttonWord(b)) && isVisible(b) && !b.closest(DIALOG_SEL) && (!b.closest('form, [role=form], .btn-box') || inTitleBar(b, section.el)) && !b.closest('nav, .el-menu, .ant-menu') && !b.parentElement?.closest('button, a, [role="button"]'),
   );
   // 同一个按钮常被多个选择器命中（外层 .btn 包着 button）：只留最外层
   const outer = cands.filter((b) => !cands.some((o) => o !== b && o.contains(b)));
@@ -400,7 +411,7 @@ export const genericDom: SiteDom = {
       if (controlsIn(own, lay.sections) > 0) return { status: 'already-open' };
       const edit = editButtonFor(own, lay.sections);
       if (!edit) return { status: 'no-button' };
-      safeClick(edit, { allowAddEdit: true });
+      safeClick(edit, { allowAddEdit: true, inTitleBar: inTitleBar(edit, own.el) });
       try {
         await waitFor(() => openDialog(document) || controlsIn(own, computeLayout().sections) > 0, 5000, '表单展开');
         cached = undefined;
@@ -412,7 +423,7 @@ export const genericDom: SiteDom = {
     const btn = addButtonFor(own, lay.sections);
     if (!btn) return { status: 'no-button' };
     const before = controlCount();
-    safeClick(btn, { allowAddEdit: true });
+    safeClick(btn, { allowAddEdit: true, inTitleBar: inTitleBar(btn, own.el) });
     try {
       await waitFor(() => openDialog(document) || controlCount() > before, 5000, '表单展开');
       return { status: 'opened' };

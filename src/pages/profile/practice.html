@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>网申练习 · 网申助手</title>
+  <link rel="stylesheet" href="shared.css">
+  <link rel="stylesheet" href="profile.css">
+</head>
+<body class="practice">
+  <strong>网申助手　/　本机练习</strong>
+  <p>已载入虚构示例。取消勾选可以保留空白，试填后可以撤销。</p>
+  <form class="card" autocomplete="off">
+    <h2>个人信息</h2>
+    <label>姓名<input id="name"></label>
+    <label>电子邮箱<input type="email" id="email"></label>
+    <h2>教育背景</h2>
+    <label>学校名称<input id="school"></label>
+    <label>专业名称<input id="major"></label>
+  </form>
+  <section class="card">
+    <strong>填写预览</strong>
+    <div id="preview"></div>
+    <button type="button" id="try" class="btn btn-primary">试填勾选项</button>
+    <button type="button" id="undo" class="btn" disabled>撤销</button>
+    <p role="status"></p>
+  </section>
+  <a href="profile.html">返回档案管理</a>
+  <script type="module" src="practice.js"></script>
+</body>
+</html>

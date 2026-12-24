@@ -9,6 +9,7 @@
 //   tabs.ts         标签页跟踪与切换
 //   render.ts       界面（scroll.ts 负责重绘时的滚动位置）
 //   custom-ui.ts    定制适配器的生成与复核
+import { restoreProgress } from './session';
 import { isCustomId } from '../../adapters/custom';
 import { isPageEvent } from '../../core/messages';
 import { loadCustomAdapters, loadProfile, loadSettings, onCustomAdaptersChanged, onProfileChanged } from '../shared/storage';
@@ -73,6 +74,14 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
   }
 });
 
+async function refreshBackupNotice() {
+  const { backupAt } = await chrome.storage.local.get('backupAt');
+  const meta = state.profile?.meta;
+  const since = Number(backupAt) || Date.parse(meta?.createdAt ?? '');
+  state.backupDue = !!meta && Date.parse(meta.updatedAt) > (Number(backupAt) || 0) &&
+    Date.now() - since >= 30 * 86400_000;
+}
+
 async function init() {
   document.getElementById('open-profile')!.addEventListener('click', openProfile);
   state.settings = await loadSettings();
@@ -90,6 +99,11 @@ async function init() {
   });
   setPanelWindow((await chrome.windows.getCurrent()).id);
   await resolveTab();
+  await restoreProgress();
+  await refreshBackupNotice();
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && (changes.backupAt || changes.profile)) void refreshBackupNotice().then(render);
+  });
   onProfileChanged((p) => {
     if (consumeSelfProfileWrite()) {
       // 侧边栏自己存回的内容：保留当前扫描结果，只更新档案

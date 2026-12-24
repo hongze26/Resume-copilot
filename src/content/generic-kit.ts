@@ -32,7 +32,7 @@ export function shownText(root: Element, popupSel?: string): string {
         /* 选择器无效 */
       }
     }
-    return /dropdown|popup|popover|menu/i.test(cls(e)) && floating(e);
+    return e.matches('[role=listbox]') || /dropdown|popup|popover|menu/i.test(cls(e)) && floating(e);
   };
   const walk = (n: Element) => {
     for (const c of Array.from(n.childNodes)) {
@@ -62,7 +62,7 @@ export function ymText(meta: Extract<GenericMeta, { type: 'ym' }>): string {
   const part = (i: number) => {
     const y = vals[i]?.match(/\d{4}/)?.[0];
     const m = vals[i + 1]?.match(/\d{1,2}/)?.[0];
-    return y && m ? `${y}-${pad(m)}` : (y ?? '');
+    return y && m ? `${y}-${pad(m)}` : (y ?? (m ? `${m}月` : ''));
   };
   // 只剩开始的年、月而“至今”勾着：结束的两个下拉被网站拿掉了
   if (meta.selects.length < 4) return meta.present?.checked ? `${part(0)} ~ 至今` : part(0);

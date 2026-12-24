@@ -12,6 +12,9 @@ import { packBackup, unpackBackup } from '../shared/backup';
 import { clearAll, loadCustomAdapters, loadProfile, loadSettings, onProfileChanged, restoreBackup, saveProfile } from '../shared/storage';
 import { clear, confirmDialog, downloadText, h, toast } from '../shared/ui';
 import { SECTIONS, type FieldSpec, type SectionSpec } from './form-spec';
+import { decryptBackup, encryptBackup, encrypted } from '../shared/backup-crypto';
+import { renderAttachments } from './attachments';
+import { backupPassword } from './backup-dialog';
 import sampleProfile from '../../../schema/sample-profile.json';
 
 type Obj = Record<string, unknown>;
@@ -326,6 +329,7 @@ function markAutoFilled() {
 // ---------------- 状态栏 ----------------
 
 function renderStatus() {
+  document.getElementById('onboarding')!.hidden = !!saved || dirty;
   clear(statusEl);
   const reviewed = draft.meta.reviewedAt && !dirty;
   statusEl.append(
@@ -465,7 +469,19 @@ function normalizeDraft(p: Profile): Profile {
   return JSON.parse(JSON.stringify(p, (_k, v) => (v === '' ? undefined : v))) as Profile;
 }
 
+let saving = false;
+
 async function doSave(): Promise<boolean> {
+  if (saving) return false;
+  saving = true;
+  try {
+    return await saveDraft();
+  } finally {
+    saving = false;
+  }
+}
+
+async function saveDraft(): Promise<boolean> {
   const candidate = normalizeDraft(draft);
   const changed = !sameJson({ ...candidate, meta: {} }, { ...(saved ?? {}), meta: {} });
   candidate.meta.updatedAt = new Date().toISOString();
@@ -488,7 +504,12 @@ async function doSave(): Promise<boolean> {
   saved = candidate;
   // 表单控件绑定在 draft 上，保留同一个对象，只同步 meta
   draft.meta = structuredClone(candidate.meta);
-  dirty = false;
+  dirty = !sameJson(normalizeDraft(draft), candidate);
+  if (dirty) {
+    renderStatus();
+    toast('保存期间又有修改，请再次保存', 'warn');
+    return false;
+  }
   if (autoFilled.size) {
     autoFilled = new Set();
     markAutoFilled();
@@ -507,8 +528,15 @@ async function doReview() {
   }
   const ok = await confirmDialog('确认已核对？', '请确认你已逐项检查过档案内容（尤其是从简历中复制过来的部分）。核对后的档案才建议用于填写。', '我已核对');
   if (!ok) return;
-  saved.meta.reviewedAt = new Date().toISOString();
-  await writeProfile(saved);
+  const reviewed = structuredClone(saved);
+  reviewed.meta.reviewedAt = new Date().toISOString();
+  try {
+    await writeProfile(reviewed);
+    saved = reviewed;
+  } catch {
+    toast('核对状态未保存，请重试', 'error');
+    return;
+  }
   draft.meta = structuredClone(saved.meta);
   renderStatus();
   toast('已标记为核对完成', 'ok');
@@ -524,12 +552,14 @@ async function doExport() {
     toast('还没有保存的档案', 'warn');
     return;
   }
-  const ok = await confirmDialog('导出备份', '备份包含档案、定制适配器、侧边栏设置和已记住的学校或专业选项。文件是明文 JSON，含有个人信息，请妥善保管。', '我知道了，导出');
-  if (!ok) return;
+  const password = await backupPassword(false);
+  if (password === undefined) return;
   try {
     const [adapters, settings, stored] = await Promise.all([loadCustomAdapters(), loadSettings(), chrome.storage.local.get(null)]);
     const backup = packBackup(profile, adapters, settings, stored);
-    downloadText(`网申档案-备份-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(backup, null, 2));
+    const file = password ? await encryptBackup(backup, password) : backup;
+    downloadText(`网申档案-${password ? '加密' : ''}备份-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(file, null, 2));
+    await chrome.storage.local.set({ backupAt: Date.now() });
   } catch (e) {
     toast(`导出失败：${e instanceof Error ? e.message : String(e)}`, 'error');
   }
@@ -564,9 +594,7 @@ async function importProfile(raw: unknown, source: string) {
   }
   const errs = validateProfile(migrated);
   if (errs.length) {
-    issues = errs;
-    renderStatus();
-    toast(`导入的档案有 ${errs.length} 处格式问题，未导入`, 'error', 6000);
+    toast(`导入的档案有 ${errs.length} 处格式问题，未导入。${pathLabel(errs[0].path)} ${errs[0].message}`, 'error', 6000);
     return;
   }
   const diffs = diffPaths(saved ?? emptyProfile(), migrated);
@@ -607,7 +635,17 @@ async function importProfile(raw: unknown, source: string) {
 
 async function doImportFile(file: File) {
   try {
-    const obj = JSON.parse(await file.text());
+    let obj: unknown = JSON.parse(await file.text());
+    if (encrypted(obj)) {
+      const password = await backupPassword(true);
+      if (!password) return;
+      try {
+        obj = await decryptBackup(obj, password);
+      } catch (e) {
+        toast((e as Error).message, 'error', 6000);
+        return;
+      }
+    }
     await importProfile(obj, `文件：${file.name}`);
   } catch {
     toast('不是有效的 JSON 文件', 'error');
@@ -615,10 +653,17 @@ async function doImportFile(file: File) {
 }
 
 async function doDeleteAll() {
-  if (!(await confirmDialog('删除全部本地数据？', '将删除本扩展保存的档案、定制适配器和设置。此操作无法撤销。建议先“导出备份”。', '继续', true))) return;
+  if (!(await confirmDialog('删除全部本地数据？', '将删除本扩展保存的档案、附件、定制适配器和设置。此操作无法撤销。建议先“导出备份”。', '继续', true))) return;
   if (!(await confirmDialog('再次确认', '真的要删除全部本地数据吗？', '删除全部', true))) return;
+  ++parseRequest;
+  lastParse = null;
+  selectionText = '';
+  clear(sourceEl);
+  sourceInfo.textContent = '';
+  document.getElementById('btn-reparse')!.hidden = true;
   selfWrite = canonicalJson(null);
   await clearAll();
+  await renderAttachments();
   saved = null;
   draft = emptyProfile();
   dirty = false;
@@ -858,7 +903,11 @@ function initQuick(ai: Awaited<ReturnType<typeof initAi>>, pending: { extra: str
   });
 }
 
+let parseRequest = 0;
+
 async function doParse(file: File) {
+  const request = ++parseRequest;
+  selectionText = '';
   lastParse = null;
   document.getElementById('btn-reparse')!.hidden = true;
   sourceInfo.textContent = '正在提取文字…';
@@ -866,10 +915,12 @@ async function doParse(file: File) {
   try {
     const { extractText } = await import('./resume-parse');
     const r = await extractText(file);
+    if (request !== parseRequest) return;
     lastParse = parseResumeText(r.text);
     await showSource(r.text, `${file.name}${r.pages ? ` · ${r.pages} 页` : ''}。已自动识别；也可以选中文字后点字段旁的“← 填入”。文件不会被保存。`, r.warning);
-    if (lastParse && !r.warning) showParsePreview(lastParse);
+    if (request === parseRequest && lastParse && !r.warning) showParsePreview(lastParse);
   } catch (e) {
+    if (request !== parseRequest) return;
     sourceInfo.textContent = e instanceof Error ? e.message : String(e);
   }
 }
@@ -913,7 +964,7 @@ document.addEventListener('selectionchange', () => {
 // ---------------- 初始化 ----------------
 
 async function init() {
-  // 先绑定选文件事件：页面一出现就可能选文件，读档案期间的选择要排队，不能丢
+  // 先绑定事件：页面一出现就可能选文件、点按钮，读档案期间的操作要排队，不能丢
   let markReady!: () => void;
   const ready = new Promise<void>((r) => (markReady = r));
   const importInput = document.getElementById('import-file') as HTMLInputElement;
@@ -928,11 +979,19 @@ async function init() {
     if (f) void ready.then(() => doParse(f));
     resumeInput.value = '';
   });
+  const onClick = (id: string, run: () => unknown) => document.getElementById(id)!.addEventListener('click', () => void ready.then(run));
+  onClick('btn-save', doSave);
+  onClick('btn-review', doReview);
+  onClick('btn-export', doExport);
+  onClick('btn-delete', doDeleteAll);
+  onClick('btn-sample', () => importProfile(structuredClone(sampleProfile), '虚构示例档案（只用于试用和测试）'));
+  onClick('practice', () => chrome.tabs.create({ url: chrome.runtime.getURL('practice.html') }));
   saved = await loadProfile();
   draft = saved ? structuredClone(saved) : emptyProfile();
   renderForm();
   renderStatus();
   markReady();
+  void renderAttachments().catch(() => toast('本机附件暂不可用', 'warn'));
   const pending = { extra: '' };
   void initAi(() => sourceEl.querySelector('pre')?.textContent ?? '', (r, transcript) => {
     lastParse = r;
@@ -941,11 +1000,6 @@ async function init() {
     showParsePreview(r);
   }).then((ai) => initQuick(ai, pending));
   formEl.addEventListener('submit', (e) => e.preventDefault());
-  document.getElementById('btn-save')!.addEventListener('click', () => void doSave());
-  document.getElementById('btn-review')!.addEventListener('click', () => void doReview());
-  document.getElementById('btn-export')!.addEventListener('click', () => void doExport());
-  document.getElementById('btn-delete')!.addEventListener('click', () => void doDeleteAll());
-  document.getElementById('btn-sample')!.addEventListener('click', () => void importProfile(structuredClone(sampleProfile), '虚构示例档案（只用于试用和测试）'));
   document.getElementById('btn-reparse')!.addEventListener('click', () => {
     if (lastParse) showParsePreview(lastParse);
   });

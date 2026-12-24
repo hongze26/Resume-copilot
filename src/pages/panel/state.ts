@@ -39,6 +39,8 @@ export interface FormPlan {
 export function initialState() { return {
   tabId: undefined as number | undefined,
   url: '',
+  documentId: '',
+  backupDue: false,
   urlBlocked: false,
   adapter: undefined as AdapterRules | undefined,
   /** 内置适配器在本页没找到它认识的简历区块时，改用通用识别 */
@@ -56,6 +58,7 @@ export function initialState() { return {
   error: '',
   sections: [] as SectionInfoMsg[],
   fields: [] as FieldDescriptor[],
+  currentValues: {} as Record<string, string>,
   lastUndo: undefined as FormPlan | undefined,
   plans: new Map<string, FormPlan>(),
   savedTexts: new Map<string, string[]>(),
@@ -124,6 +127,7 @@ export const working = () => state.busy || [...state.plans.values()].some((p) =>
 
 export function resetPageState(note: string) {
   state.pageRevision++;
+  state.documentId = '';
   state.scanned = false;
   state.fallbackGeneric = false;
   state.frames = undefined;
@@ -138,6 +142,7 @@ export function resetPageState(note: string) {
   state.selectedRecord.clear();
   state.doneRecords.clear();
   state.fields = [];
+  state.currentValues = {};
   state.error = '';
   state.diagReport = '';
   state.pageNote = note;

@@ -1,14 +1,14 @@
 // Content Script 入口：只读取页面结构、执行已确认的写入。完整档案从不进入这里。
 import { isRequest, MSG_VERSION, type PageEvent, type Request, type Response, type SectionInfoMsg } from '../core/messages';
 import { diagnose } from './diag';
-import { execute, undo } from './exec';
+import { execute, protectForms, undo } from './exec';
 import { snapshot } from './drivers';
 import { norm } from '../core/normalize/text';
 import { sanitizeHints } from '../core/platform-hints';
 import { platformInfo, setCustomHints } from './platform';
 import { isVisible, text } from './dom';
 import { probe } from './probe';
-import { describeFormWithValues, frameStats, relocate, scan } from './scan';
+import { describeFormWithValues, fileSlot, frameStats, labelOf, registry, relocate, scan } from './scan';
 import { flash } from './overlay';
 import { hasInlineGroups, resumeSectionTitles, siteDomFor, type SiteDom } from './site';
 
@@ -19,6 +19,7 @@ const w = window as unknown as Record<string, unknown>;
 
 if (!w[FLAG]) {
   w[FLAG] = true;
+  const documentId = crypto.randomUUID?.() ?? String(performance.timeOrigin);
   let currentSite: SiteDom = siteDomFor('generic');
 
   const sectionsInfo = (site: SiteDom): SectionInfoMsg[] => site.findSections().map((s) => site.info(s));
@@ -76,7 +77,7 @@ if (!w[FLAG]) {
     'click',
     (e) => {
       try {
-        if (currentSite.id === 'generic') return;
+        if (!e.isTrusted || currentSite.id === 'generic') return;
         const t = e.target instanceof Element ? e.target.closest('button, [role="button"], a') : null;
         if (!t || !(currentSite.isSaveButton ? currentSite.isSaveButton(t) : /^(保存|确定|完成)$/.test(norm(text(t))))) return;
         const section = currentSite.sectionOf(t);
@@ -99,7 +100,7 @@ if (!w[FLAG]) {
   async function handle(req: Request): Promise<Response> {
     switch (req.type) {
       case 'rc/ping':
-        return { ok: true, type: 'rc/ping', version: MSG_VERSION };
+        return { ok: true, type: 'rc/ping', version: MSG_VERSION, documentId };
       case 'rc/scan': {
         setCustomHints(sanitizeHints(req.hints));
         currentSite = siteDomFor(req.adapterId);
@@ -117,6 +118,38 @@ if (!w[FLAG]) {
           inlineGroups: generic ? hasInlineGroups() : undefined,
         };
       }
+      case 'rc/attach': {
+        const reg = registry.get(req.key);
+        const input = reg?.el as HTMLInputElement | undefined;
+        const slot = input && fileSlot(input, labelOf(input, input));
+        if (!input || !slot || reg?.kind !== 'upload' || reg.label !== labelOf(input, input) ||
+            !(slot === 'resume' ? req.mime === 'application/pdf' : /^image\/(png|jpeg)$/.test(req.mime))) {
+          return { ok: false, error: '文件框已变化，请重新扫描' };
+        }
+        const accept = input.accept.toLowerCase().split(',').map((s) => s.trim());
+        if (input.accept && !accept.some((a) => a === req.mime || (a === 'image/*' && slot === 'portrait') || (a.startsWith('.') && req.name.toLowerCase().endsWith(a)))) {
+          return { ok: false, error: '网站不接受这个文件格式' };
+        }
+        const transfer = new DataTransfer();
+        const bytes = Uint8Array.from(atob(req.data), (c) => c.charCodeAt(0));
+        transfer.items.add(new File([bytes], req.name, { type: req.mime }));
+        const release = protectForms();
+        try {
+          input.files = transfer.files;
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+        } finally { release(); }
+        return { ok: true, type: req.type };
+      }
+      case 'rc/read-fields': {
+        const values: Record<string, string> = {};
+        for (const key of req.keys) {
+          const el = relocate(currentSite, key);
+          const field = registry.get(key);
+          if (el && field && !el.matches('input[type=password],input[type=hidden],input[type=file]')) values[key] = snapshot(el, field.kind);
+        }
+        return { ok: true, type: req.type, values };
+      }
       case 'rc/probe':
         return { ok: true, type: 'rc/probe', probes: await probe(req.keys) };
       case 'rc/exec': {
@@ -128,9 +161,6 @@ if (!w[FLAG]) {
       }
       case 'rc/undo':
         return { ok: true, type: 'rc/undo', results: await undo(req.runId) };
-      case 'rc/sections':
-        currentSite = siteDomFor(req.adapterId);
-        return { ok: true, type: 'rc/sections', sections: sectionsInfo(currentSite) };
       case 'rc/saved-records': {
         const site = siteDomFor(req.adapterId);
         const s = site.findSections().find((x) => x.key === req.sectionKey);
@@ -164,13 +194,6 @@ if (!w[FLAG]) {
         flash(el);
         return { ok: true, type: 'rc/locate', found: true };
       }
-      case 'rc/read-form': {
-        const site = siteDomFor(req.adapterId);
-        const s = site.findSections().find((x) => x.key === req.sectionKey);
-        if (!s) return { ok: true, type: 'rc/read-form', values: [] };
-        const values = site.openForms(s).flatMap((form, i) => describeFormWithValues(site, s, form, i, snapshot)).map((f) => ({ key: f.key, label: f.label, id: f.id, kind: f.kind, formIndex: f.formIndex, text: f.text, section: f.section, sectionKey: f.sectionKey, placeholder: f.placeholder, options: f.options, disabled: f.disabled }));
-        return { ok: true, type: 'rc/read-form', values };
-      }
       case 'rc/diagnose': {
         const site = siteDomFor(req.adapterId);
         const report = await diagnose(site, req.adapterId, typeof __VERSION__ === 'string' ? __VERSION__ : 'dev');
@@ -179,11 +202,19 @@ if (!w[FLAG]) {
     }
   }
 
+  let active = false;
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     // 只接受本扩展自身发来的消息
     if (sender.id !== chrome.runtime.id) return false;
     if (!isRequest(msg)) return false;
+    const exclusive = !['rc/ping', 'rc/scroll-to', 'rc/locate', 'rc/saved-records'].includes(msg.type);
+    if (exclusive && active) {
+      sendResponse({ ok: false, error: '上一项操作尚未完成，请稍后再试' });
+      return false;
+    }
+    if (exclusive) active = true;
     handle(msg)
+      .finally(() => { if (exclusive) active = false; })
       .then(sendResponse)
       .catch((e: unknown) => sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) } satisfies Response));
     return true;

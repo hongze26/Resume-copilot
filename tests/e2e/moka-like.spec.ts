@@ -17,16 +17,9 @@ async function scan(panel: Page) {
 }
 
 async function fillAll(panel: Page) {
-  // 逐个点“填写选中的 N 项”（N 为 0 的按钮是禁用的，不点）；每点一个，等它执行完、按钮消失
-  const enabled = panel.locator('button:not([disabled])', { hasText: /填写选中的 [1-9]\d* 项/ });
-  for (let guard = 0; guard < 30; guard++) {
-    const n = await enabled.count();
-    if (n === 0) break;
-    await enabled.first().click();
-    // 执行期间其余“填写”按钮都禁用；执行完这一份的按钮换成结果，其余恢复
-    await expect(panel.locator('[data-progress]')).toHaveCount(0, { timeout: 120_000 });
-    await expect(enabled).toHaveCount(n - 1, { timeout: 30_000 });
-  }
+  await panel.locator('#fill-page').click();
+  await expect(panel.locator('#scan')).toBeEnabled({ timeout: 120_000 });
+  await expect(panel.locator('[data-progress]')).toHaveCount(0);
 }
 
 interface Diag {
@@ -117,8 +110,7 @@ test('平台提示：字段名、控件类型、需本人完成的项都读对',
   const fx = await values(page);
   expect(Object.values(fx.values).filter((v) => v !== '' && v !== false)).toEqual([]);
   await expect(page.locator('[class*="sd-Dropdown-dropdown"]')).toHaveCount(0);
-  // 必填下拉被点开又关上后，网站在控件里显示“必填项未填写”：这句话不能被当成已选的值
-  await expect(page.locator('[class*="sd-Input-message"]', { hasText: '必填项未填写' })).toHaveCount(2);
+  await expect(page.locator('[class*="sd-Input-message"]', { hasText: '必填项未填写' })).toHaveCount(0);
   await expect(row(panel, '个人信息', '性别').locator('.row-value')).toHaveText('女');
 });
 
@@ -157,6 +149,7 @@ test('平台提示：下拉、年月、起止、至今、搜索框都能填上�
   await result.getByRole('checkbox').check();
   await result.getByRole('button', { name: '改选“示例财经大学（主校区）”' }).click();
   await expect.poll(async () => (await values(page)).values['教育背景#0.学校名称']).toBe('示例财经大学（主校区）');
+  await expect(panel.locator('#scan')).toBeEnabled({ timeout: 30_000 });
   await page.reload();
   await scan(panel);
   const schoolRow = row(panel, '教育背景', '学校名称');
@@ -225,10 +218,11 @@ test('大模型挑选：默认不出现；打开开关后逐次确认，只发�
   const { page, panel } = await openWithPanel(context, extensionId, MOKA);
   await scan(panel);
   const edu = panel.locator('.section-card:has(h2:text-is("教育背景"))');
-  expect(await level(panel, '教育背景', '是否全日制')).toBe('跳过');
+  expect(await level(panel, '教育背景', '是否全日制')).toBe('高');
   await expect(panel.getByTestId('ai-pick-offer')).toHaveCount(0); // 开关默认关
   await panel.locator('summary', { hasText: '设置' }).click();
   await panel.locator('input[data-setting="aiEnumPick"]').check();
+  await scan(panel);
   const offer = panel.getByTestId('ai-pick-offer');
   await expect(offer).toBeVisible();
   await offer.getByRole('button', { name: '让大模型从选项里挑' }).click();

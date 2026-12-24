@@ -15,7 +15,7 @@ export type PathLabel = (path: string) => string;
 
 export function apiUrl(endpoint: string): URL {
   const url = new URL(endpoint.trim());
-  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))) {
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(url.hostname))) {
     throw new Error('API 地址必须使用 HTTPS；本机服务可用 HTTP');
   }
   if (url.username || url.password || url.search || url.hash) throw new Error('API 地址不能包含密码、查询参数或片段');
@@ -206,6 +206,11 @@ function toResult(data: AiData, sourceText: string, enums: EnumLabels = {}, labe
       for (const [key, raw] of Object.entries(item)) {
         if (key === 'id' || isEmptyValue(raw)) continue;
         if (!props[key]) { dropped.push(`${label(where)} · ${key}：档案里没有这一项，已跳过`); continue; }
+        if (['description', 'introduction', 'duty', 'achievement', 'body', 'schoolExperience', 'note'].includes(key) &&
+            (typeof raw !== 'string' || !sourceText.includes(raw.trim()))) {
+          dropped.push(`${label(`${where}.${key}`)}：没有找到这段原文`);
+          continue;
+        }
         record[key] = coerce(`${col}.${key}`, raw, props[key], enums);
       }
       // 只丢格式不对的那几项；整条的结构不对才丢整条

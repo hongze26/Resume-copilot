@@ -1,4 +1,7 @@
 // 侧边栏界面：站点信息、档案状态、区块与计划、结果、适配器栏、设置。每次 render() 整体重绘。
+import { uploadChoices } from './attachments';
+import { saveProgress } from './session';
+import { problemTools } from './field-actions';
 import { ADAPTERS } from '../../adapters/registry';
 import type { CustomAdapterDef } from '../../adapters/custom';
 import { deleteAdapter, editFieldMapping, openReview, renameAdapter, startGenerate } from './custom-ui';
@@ -18,7 +21,7 @@ import { startAiPick } from './ai-pick-ui';
 import { app, withAnchor } from './scroll';
 import { send, ensureContent } from './bridge';
 import { sectionCollection, orderedRecords, recordTitle, recordStatus, boundRecord } from './records';
-import { doScan, planFor, probeAndMerge, executePlan, fillAdditional, undoPlan, retryWithCandidate, openForm, applyPicks } from './flow';
+import { pagePlans, executePage, execItemsFrom, doScan, planFor, probeAndMerge, executePlan, fillAdditional, undoPlan, retryWithCandidate, openForm, applyPicks } from './flow';
 import { restoreOptions, schoolOption } from './option-memory';
 import { requestTabAccess, resumePendingActivation } from './tabs';
 
@@ -70,7 +73,7 @@ export function dayInput(fp: FormPlan, it: PlanItem, c: Choice, rerender: () => 
     const d = parseDate(inp.value);
     if (d && d !== 'present') {
       c.value = it.kind === 'date' ? { t: 'date', date: d as DateParts } : c.value;
-      c.checked = !!c.value;
+      c.checked = !it.conflict && !!c.value;
     } else {
       c.value = undefined;
       c.checked = false;
@@ -156,8 +159,8 @@ function fieldTools(it: PlanItem, opts: { copy: boolean; locate: boolean }, copy
 
 export function renderRow(fp: FormPlan | null, it: PlanItem, canExec: boolean, rerender: () => void): HTMLElement {
   const c = fp?.choices.get(it.fieldKey) ?? { checked: false };
-  const actionable = canExec && (it.level === 'high' || it.level === 'medium') && fp?.state === 'preview';
-  const cb = h('input', { type: 'checkbox', 'aria-label': `填写“${it.label}”`, checked: c.checked, disabled: !actionable || (!c.value && it.level === 'medium') }) as HTMLInputElement;
+  const actionable = !working() && canExec && (it.level === 'high' || it.level === 'medium') && fp?.state === 'preview';
+  const cb = h('input', { type: 'checkbox', 'aria-label': `${it.conflict ? '改用档案值' : '填写'}“${it.label}”`, checked: c.checked, disabled: !actionable || (!c.value && it.level === 'medium') }) as HTMLInputElement;
   cb.addEventListener('change', () => {
     c.checked = cb.checked && !!c.value;
     rerender();
@@ -178,7 +181,7 @@ export function renderRow(fp: FormPlan | null, it: PlanItem, canExec: boolean, r
       sel.addEventListener('change', () => {
         const cd = sel.value === '' ? undefined : it.candidates![Number(sel.value)];
         c.value = cd?.value;
-        c.checked = !!cd;
+        c.checked = !it.conflict && !!cd;
         rerender();
       });
       valueEl = h('div', { class: 'row-value' }, sel);
@@ -210,8 +213,11 @@ export function renderRow(fp: FormPlan | null, it: PlanItem, canExec: boolean, r
     actionable ? cb : h('span', {}),
     h('div', { class: 'row-label' }, it.label || '（无标签）'),
     badge(it.level),
-    valueEl,
+    it.conflict ? h('div', { class: 'row-value conflict' },
+      h('div', { class: 'small' }, '网页值：', it.conflict),
+      h('strong', {}, '档案值：'), valueEl, h('strong', { class: 'replace-label' }, '勾选「改用档案值」才会覆盖')) : valueEl,
     tools,
+    fp && fp.state === 'preview' && !isQuietSkip(it) && (it.level === 'low' || it.level === 'skip') ? problemTools(fp, it, it.skipReason) : null,
     it.reasons.length
       ? h('details', {}, h('summary', {}, '依据'), h('ul', { class: 'reasons' }, ...it.reasons.map((r) => h('li', {}, r))), it.level !== 'low' ? adjust : null)
       : null,
@@ -219,7 +225,12 @@ export function renderRow(fp: FormPlan | null, it: PlanItem, canExec: boolean, r
 }
 
 export function renderResults(fp: FormPlan): HTMLElement {
-  const res = fp.results ?? [];
+  const res = [...(fp.results ?? [])];
+  for (const it of fp.items) {
+    if ((it.level === 'skip' || it.level === 'low') && !isQuietSkip(it) && !res.some((r) => r.fieldKey === it.fieldKey)) {
+      res.push({ fieldKey: it.fieldKey, label: it.label, status: 'skipped', reason: it.skipReason });
+    }
+  }
   const ok = res.filter((r) => r.status === 'ok').length;
   const wrap = h('div', { class: 'exec-bar' });
   if (fp.stopped) wrap.append(h('div', { class: 'banner banner-error' }, fp.stopped));
@@ -250,7 +261,8 @@ export function renderResults(fp: FormPlan): HTMLElement {
       const tools = fieldTools(item, { copy: true, locate: true }, item.copyText ?? (chosen ? valueDisplay(chosen) : undefined));
       if (tools) li.append(tools);
     }
-    if (r.status === 'failed' && r.candidates && r.candidates.length && state.adapter?.allowExecute) {
+    if (item && r.status !== 'ok') li.append(problemTools(fp, item, r.reason));
+    if (r.status === 'failed' && item?.sensitivity !== 'high' && r.candidates && r.candidates.length && state.adapter?.allowExecute) {
       const item = fp.items.find((it) => it.fieldKey === r.fieldKey);
       const remember = h('input', { type: 'checkbox' });
       if (item && schoolOption(state.url, item)) {
@@ -309,6 +321,8 @@ export function renderFormPlan(fp: FormPlan): HTMLElement {
   const rerender = () => {
     const fresh = renderFormPlan(fp);
     box.replaceWith(fresh);
+    saveProgress();
+    updatePageButton();
   };
   if (fp.items.length === 0) {
     box.append(h('p', { class: 'muted small' }, '这份表单里没有可处理的字段。'));
@@ -319,7 +333,7 @@ export function renderFormPlan(fp: FormPlan): HTMLElement {
   const rowsOf = (items: PlanItem[]) => h('div', { class: 'rows' }, ...items.map((it) => renderRow(fp, it, !!state.adapter?.allowExecute, rerender)));
   const title = (level: Level | undefined, text: string) => h('span', { class: 'group-title' }, level ? badge(level) : null, level ? ' ' : null, text);
   if (g.review.length) {
-    box.append(h('div', { class: 'row-group', 'data-group': 'review' }, h('div', { class: 'group-head' }, title('medium', `请核对 ${g.review.length} 项：大致对得上，已先选好`)), rowsOf(g.review)));
+    box.append(h('div', { class: 'row-group', 'data-group': 'review' }, h('div', { class: 'group-head' }, title('medium', `请核对 ${g.review.length} 项`)), rowsOf(g.review)));
   }
   if (g.sure.length) {
     const unchecked = fp.state === 'preview' ? g.sure.filter((it) => fp.choices.get(it.fieldKey)?.checked === false).length : 0;
@@ -509,7 +523,7 @@ export function renderGenericHeader(): HTMLElement {
         ? `${state.adapter?.name ?? ''}适配器没有在这个页面上找到它认识的简历区块（可能不是“申请简历”页，或网站改版），已改用通用识别。`
         : isCustom()
           ? `使用定制适配器“${state.adapter?.name ?? ''}”识别本页。`
-          : '通用识别：按字段名称对应档案。“高”默认勾选，“中”需要你选定，其余不填写；填写前请逐项核对。',
+          : '通用识别 · 高、中默认勾选，请核对。已有内容默认保留。',
     ),
   );
   if (state.platform?.notes.length) {
@@ -598,9 +612,18 @@ export function renderDiag(): HTMLElement {
   return det;
 }
 
+function updatePageButton() {
+  const button = document.querySelector<HTMLButtonElement>('#fill-page');
+  if (!button) return;
+  const count = pagePlans().reduce((n, fp) => n + execItemsFrom(fp, fp.items).length, 0);
+  button.textContent = `整页填写 · 已选 ${count} 项`;
+  button.disabled = !count || working();
+}
+
 export function render(): void {
   resumePendingActivation();
   withAnchor(renderInto);
+  saveProgress();
 }
 
 export function renderInto(): void {
@@ -636,7 +659,7 @@ export function renderInto(): void {
       h(
         'div',
         { class: 'banner banner-warn' },
-        '还没有已保存的档案。请在“档案管理”页填写（可以导入简历自动识别），然后点右上角“保存”——没点保存的内容侧边栏读不到。',
+        '先打开档案管理。可以用虚构示例试填，或导入简历，核对后保存。',
         h('div', { style: 'margin-top:6px' }, h('button', { class: 'btn btn-small', onclick: openProfile }, '打开档案管理')),
       ),
     );
@@ -652,6 +675,8 @@ export function renderInto(): void {
   } else {
     app.append(h('div', { class: 'small muted' }, `档案：已核对（${new Date(state.profile.meta.reviewedAt).toLocaleString('zh-CN')}）`));
   }
+  if (state.backupDue) app.append(h('div', { class: 'small muted' }, '档案有新修改，已超过 30 天未导出。 ',
+    h('button', { class: 'btn btn-small', onclick: openProfile }, '去备份')));
   const previousFill = state.lastUndo;
   if (previousFill?.runIds.length && ![...state.plans.values()].includes(previousFill)) {
     app.append(h('button', { class: 'btn', disabled: working(), onclick: () => void undoPlan(previousFill) }, '撤销上次填写'));
@@ -677,6 +702,7 @@ export function renderInto(): void {
   if (state.scanned) {
     const generic = isGenericFlow();
     if (generic) app.append(renderGenericHeader());
+    if (state.fields.some((f) => f.fileSlot)) app.append(uploadChoices());
     // 可选：下拉的选项里找不到档案里的值时，请大模型从选项里挑（设置里打开；每次发送前确认）
     if (state.settings?.aiEnumPick) {
       const reqs = pickCandidates([...state.plans.values()].filter((p) => p.state === 'preview').flatMap((p) => p.items), state.fields);
@@ -694,6 +720,11 @@ export function renderInto(): void {
     const shown = state.sections.map(renderSection).filter((x): x is HTMLElement => !!x);
     if (shown.length === 0 && !generic) app.append(h('div', { class: 'banner banner-warn' }, '没有识别到简历区块。请确认打开的是“申请简历”页面。'));
     app.append(...shown);
+    if (pagePlans().length) {
+      app.append(h('div', { class: 'page-submit' },
+        h('button', { id: 'fill-page', class: 'btn btn-primary', onclick: () => void executePage() })));
+      updatePageButton();
+    }
   }
   app.append(renderDiag());
   app.append(renderSettings());
@@ -802,7 +833,7 @@ export function renderSettings(): HTMLElement {
     return h('label', { class: 'setting-row small' }, cb, ' ', label);
   };
   det.append(toggle('writebackPrompt', '在网页上点“保存”时，询问是否把页面内容存回档案'), toggle('followPage', '侧边栏跟随网页滚动到对应区块'),
-    toggle('aiEnumPick', '下拉的选项里找不到档案里的值时，可以让大模型从选项里挑（每次发送前给你看内容；不发姓名、联系方式、证件）'),
+    toggle('aiEnumPick', '扫描时展开自研下拉，缺少匹配时可请大模型挑选（发送前确认）。可能触发必填提示，修改后请重新扫描。'),
   );
   return det;
 }

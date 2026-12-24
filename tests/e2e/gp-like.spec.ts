@@ -236,8 +236,8 @@ test.describe('国聘同结构夹具', () => {
     const { page, panel } = await openWithPanel(context, extensionId, `${GP}?prefill=1`);
     await scan(panel);
     await expect(section(panel, 'basic').locator('.form-plan')).toBeVisible();
-    expect(await levelOf(panel, 'basic', '邮箱')).toBe('跳过');
-    await expect(row(panel, 'basic', '邮箱')).toContainText('已经有内容');
+    await expect(row(panel, 'basic', '邮箱')).toContainText('keep.me@example.com');
+    await expect(row(panel, 'basic', '邮箱').getByRole('checkbox')).not.toBeChecked();
     await exec(page, panel, 'basic');
     expect((await fixtureState(page)).values.basic.email).toBe('keep.me@example.com');
   });

@@ -60,8 +60,10 @@ const MONTHS: Record<string, string> = { jan: '01', feb: '02', mar: '03', apr: '
 /** 英文简历的日期写法统一成“2019.09”：Sep 2019、Sept. 2019、09/2019。 */
 function normDates(s: string): string {
   return s
+    .replace(/\b((?:19|20)\d{2})[ /.-]+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\b(?!\s+(?:19|20)\d{2})/gi,
+      (_m, y: string, mon: string) => `${y}.${MONTHS[mon.toLowerCase()]}`)
     .replace(/\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s*,?\s*((?:19|20)\d{2})\b/gi, (_m, mon: string, y: string) => `${y}.${MONTHS[mon.slice(0, 3).toLowerCase()]}`)
-    .replace(/(?<![\d.])(0?[1-9]|1[0-2])\s*\/\s*((?:19|20)\d{2})\b/g, (_m, mon: string, y: string) => `${y}.${mon.padStart(2, '0')}`);
+    .replace(/(?<![\d./])(0?[1-9]|1[0-2])\s*\/\s*((?:19|20)\d{2})\b/g, (_m, mon: string, y: string) => `${y}.${mon.padStart(2, '0')}`);
 }
 
 /** 不改全角标点的规整：长文本（自我评价、工作描述）从这里取，保留原文的中文标点。 */
@@ -211,7 +213,7 @@ function splitHeadingLine(line: string): { heading: string; rest: string } | und
 const DAY = String.raw`(?:[.\-/](\d{1,2})(?!\d)\s*日?|\s*(\d{1,2})\s*日)?`;
 const YM = String.raw`(\d{4})\s*(?:[.\-/年]\s*(\d{1,2})\s*月?${DAY})?`;
 const PRESENT = String.raw`(至今|今|现在|目前|present|now|current)`;
-const RANGE_RE = new RegExp(String.raw`${YM}\s*(?:[-–—~～至到]+|\bto\b)\s*(?:${YM}|${PRESENT})`, 'i');
+const RANGE_RE = new RegExp(String.raw`${YM}\s*(?:[-–—~～至到]+|\bto\b|\s*\.\.\s*)\s*(?:${YM}|${PRESENT})`, 'i');
 
 interface Range {
   start: string;

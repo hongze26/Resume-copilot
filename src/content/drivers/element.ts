@@ -45,19 +45,13 @@ function nearest(el: Element, list: Element[]): Element | null {
 export async function closeElementOverlays(doc: Document = document): Promise<void> {
   for (let i = 0; i < 3 && shown(doc, OVERLAY_SEL).length > 0; i++) {
     const active = doc.activeElement instanceof Element ? doc.activeElement : doc.body;
-    fireKey(active, 'Escape');
+    if (!active.closest('.el-dialog, [role=dialog]')) fireKey(active, 'Escape');
     fireMouse(doc.body, 'mousedown');
     fireMouse(doc.body, 'mouseup');
     await sleep(120);
   }
   const start = Date.now();
   while (Date.now() - start < 600 && Array.from(doc.querySelectorAll(OVERLAY_SEL)).some((d) => isVisible(d))) await sleep(40);
-}
-
-function focusInput(input: HTMLInputElement): void {
-  focusEl(input);
-  // 侧边栏获得焦点时页面窗口不在前台，focus() 不一定派发事件；补派一次（Vue 只会把下拉设为“打开”，可重复）
-  input.dispatchEvent(new FocusEvent('focus'));
 }
 
 // ---------------- 下拉 Select ----------------
@@ -92,7 +86,7 @@ async function openSelect(el: Element): Promise<Element> {
   if (el.classList.contains('is-disabled') || input?.disabled) throw new Error('locked');
   await closeElementOverlays(el.ownerDocument);
   // 1.x：输入框 focus 即打开；2.x：focus 只对可搜索下拉生效，其余要点击外层
-  if (input) focusInput(input);
+  if (input) focusEl(input);
   let dd = await waitFor(() => selectDropdown(el), 400, '下拉框展开').catch(() => null);
   if (!dd) {
     safeClick(el.querySelector('.el-select__wrapper, .el-input') ?? el);
@@ -162,7 +156,7 @@ async function fillSelect(el: Element, v: Extract<FillValue, { t: 'option' }> | 
       if (input) blurEl(input);
     }
     await settle(100);
-    return norm(selectedText(el)).includes(norm(want)) ? OK : fail('verify-failed', '选择后显示与目标不一致');
+    return norm(selectedText(el)) === norm(want) ? OK : fail('verify-failed', '选择后显示与目标不一致');
   } catch (e) {
     await closeSelectEl(el);
     throw e;
@@ -275,7 +269,7 @@ function pickerPanel(doc: Document): Element | null {
 
 /** 聚焦 → 等面板挂载 → 写入文字 → change。不收起面板（区间要连续写两个框）。 */
 async function typeInto(input: HTMLInputElement, value: string): Promise<void> {
-  focusInput(input);
+  focusEl(input);
   await waitFor(() => pickerPanel(input.ownerDocument), 800, '日期面板展开').catch(() => undefined);
   await sleep(60);
   setNativeValue(input, value);
@@ -374,7 +368,7 @@ async function pickDateOnPanel(el: Element, input: HTMLInputElement, target: Dat
 /** 打开只读日期框的面板（focus，不行再点击）。 */
 async function openDatePanel(el: Element, input: HTMLInputElement): Promise<Element | null> {
   await closeElementOverlays(el.ownerDocument);
-  focusInput(input);
+  focusEl(input);
   let panel = await waitFor(() => pickerPanel(el.ownerDocument), 600, '日期面板展开').catch(() => null);
   if (!panel) {
     safeClick(input);
@@ -482,7 +476,7 @@ export async function fillAutocomplete(el: Element, value: string): Promise<Driv
   const input = inputOf(el) as HTMLInputElement | null;
   if (!input) return fail('not-supported', '找不到输入框');
   if (input.disabled) return fail('locked');
-  focusInput(input);
+  focusEl(input);
   setNativeValue(input, value);
   const doc = el.ownerDocument;
   const items = () =>
@@ -491,9 +485,10 @@ export async function fillAutocomplete(el: Element, value: string): Promise<Driv
       .flatMap((d) => Array.from(d.querySelectorAll('li')))
       .filter((li) => isVisible(li) && !li.classList.contains('is-loading'));
   // 网站对输入做了防抖（约 300ms）再请求候选：先等候选出现，再等它稳定
-  await waitFor(() => (items().length ? true : null), 2500, '候选出现').catch(() => undefined);
+  await waitFor(() => items().some((li) => norm(text(li)) === norm(value)), 4500, '同名候选').catch(() => undefined);
   const list = await waitStable(() => items().map(text), 250, 2500).catch(() => undefined);
-  const hit = items().find((li) => norm(text(li)) === norm(value));
+  const hits = items().filter((li) => norm(text(li)) === norm(value));
+  const hit = list && hits.length === 1 ? hits[0] : undefined;
   if (hit) {
     safeClick(hit);
     await settle(250);
@@ -504,6 +499,7 @@ export async function fillAutocomplete(el: Element, value: string): Promise<Driv
   blurEl(input);
   await settle(150);
   if (norm(input.value) !== norm(value)) return fail('verify-failed', `页面显示“${input.value || '空'}”`);
+  if (hits.length > 1) return fail('no-option', '多个同名候选，请在网页上核对');
   if (!hit) return { ok: true, detail: list && list.length ? '候选里没有名称完全一致的项，已保留输入的全称' : '没有出现候选，已保留输入的全称' };
   return OK;
 }

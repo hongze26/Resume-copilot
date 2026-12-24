@@ -45,10 +45,16 @@ export async function postChat(config: AiConfig, messages: ChatMessage[], signal
   let response = await send(true);
   if (response.status === 400 || response.status === 422) response = await send(false);
   if (!response.ok) throw new Error(`API 请求失败（HTTP ${response.status}${await providerMessage(response)}）。请检查地址、密钥、模型名称、权限及额度。`);
-  const body = await response.json();
-  const choice = body.choices?.[0];
+  let body;
+  try {
+    body = await response.json();
+  } catch {
+    throw new Error('API 响应不是完整的 JSON，请检查接口地址或稍后重试');
+  }
+  const choice = body?.choices?.[0];
   if (choice?.finish_reason === 'length') throw new Error(`模型输出被截断，${truncatedHint}`);
-  const content = choice?.message?.content;
+  const parts = choice?.message?.content;
+  const content = Array.isArray(parts) ? parts.map((p) => p?.type === 'text' && typeof p.text === 'string' ? p.text : '').join('') : parts;
   if (typeof content !== 'string' || !content.trim()) throw new Error('API 返回空内容或不兼容的格式');
   return content;
 }

@@ -22,20 +22,22 @@ export type Request =
   | { type: 'rc/ping'; version: 1 }
   /** hints：定制适配器带的页面结构提示（content/platform），页面收到后再校验一次 */
   | { type: 'rc/scan'; version: 1; adapterId: string; sectionKey?: string; hints?: SerialHints }
+  | { type: 'rc/attach'; version: 1; key: string; name: string; mime: string; data: string }
+  | { type: 'rc/read-fields'; version: 1; keys: string[] }
   | { type: 'rc/probe'; version: 1; keys: string[] }
   | { type: 'rc/exec'; version: 1; runId: string; items: ExecItem[] }
   | { type: 'rc/undo'; version: 1; runId?: string }
-  | { type: 'rc/sections'; version: 1; adapterId: string }
   | { type: 'rc/saved-records'; version: 1; adapterId: string; sectionKey: string }
   | { type: 'rc/open-form'; version: 1; adapterId: string; sectionKey: string }
   | { type: 'rc/diagnose'; version: 1; adapterId: string }
   | { type: 'rc/scroll-to'; version: 1; adapterId: string; sectionKey: string }
   /** 把网页滚到某个已扫描的字段并闪一下框，方便本人找到它 */
-  | { type: 'rc/locate'; version: 1; adapterId: string; fieldKey: string }
-  | { type: 'rc/read-form'; version: 1; adapterId: string; sectionKey: string; keys: string[] };
+  | { type: 'rc/locate'; version: 1; adapterId: string; fieldKey: string };
 
 export type Response =
-  | { ok: true; type: 'rc/ping'; version: number }
+  | { ok: true; type: 'rc/ping'; version: number; documentId: string }
+  | { ok: true; type: 'rc/attach' }
+  | { ok: true; type: 'rc/read-fields'; values: Record<string, string> }
   | {
       ok: true;
       type: 'rc/scan';
@@ -54,13 +56,11 @@ export type Response =
   | { ok: true; type: 'rc/probe'; probes: ProbeResult[] }
   | { ok: true; type: 'rc/exec'; results: ExecResult[] }
   | { ok: true; type: 'rc/undo'; results: ExecResult[] }
-  | { ok: true; type: 'rc/sections'; sections: SectionInfoMsg[] }
   | { ok: true; type: 'rc/saved-records'; texts: string[] }
   | { ok: true; type: 'rc/open-form'; status: 'opened' | 'already-open' | 'unsaved-form' | 'no-button' | 'timeout' }
   | { ok: true; type: 'rc/diagnose'; report: unknown }
   | { ok: true; type: 'rc/scroll-to' }
   | { ok: true; type: 'rc/locate'; found: boolean }
-  | { ok: true; type: 'rc/read-form'; values: FieldValueMsg[] }
   | { ok: false; error: string };
 
 /** 页面上某个控件当前显示的内容（只在用户点“保存”时读取，用于存回档案；只发给本扩展的侧边栏）。 */
@@ -87,16 +87,16 @@ export type PageEvent =
 const REQUEST_TYPES = new Set([
   'rc/ping',
   'rc/scan',
+  'rc/attach',
+  'rc/read-fields',
   'rc/probe',
   'rc/exec',
   'rc/undo',
-  'rc/sections',
   'rc/saved-records',
   'rc/open-form',
   'rc/diagnose',
   'rc/scroll-to',
   'rc/locate',
-  'rc/read-form',
 ]);
 
 const isStr = (v: unknown): v is string => typeof v === 'string';
@@ -109,7 +109,6 @@ export function isRequest(m: unknown): m is Request {
   if (!isStr(r.type) || !REQUEST_TYPES.has(r.type) || r.version !== MSG_VERSION) return false;
   switch (r.type) {
     case 'rc/scan':
-    case 'rc/sections':
     case 'rc/diagnose':
       return isStr(r.adapterId);
     case 'rc/saved-records':
@@ -118,8 +117,9 @@ export function isRequest(m: unknown): m is Request {
       return isStr(r.adapterId) && isStr(r.sectionKey);
     case 'rc/locate':
       return isStr(r.adapterId) && isStr(r.fieldKey);
-    case 'rc/read-form':
-      return isStr(r.adapterId) && isStr(r.sectionKey) && isArr(r.keys) && r.keys.every(isStr);
+    case 'rc/attach':
+      return isStr(r.key) && isStr(r.name) && isStr(r.mime) && isStr(r.data);
+    case 'rc/read-fields':
     case 'rc/probe':
       return isArr(r.keys) && r.keys.every(isStr);
     case 'rc/exec':

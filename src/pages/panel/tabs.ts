@@ -1,6 +1,7 @@
 // 标签页跟踪：侧边栏绑定哪个标签页、切换标签页时保存/恢复各自的状态、页面跳转后重置。
+import { restoreProgress } from './session';
 import { toast } from '../shared/ui';
-import { state, setState, pickAdapter, tabStates, scrollPositions, working, resetPageState, initialState, fixedTabId } from './state';
+import { state, setState, pickAdapter, adapterOverride, tabStates, scrollPositions, working, resetPageState, initialState, fixedTabId } from './state';
 import { render } from './render';
 
 let pendingActivation = false;
@@ -65,10 +66,14 @@ export async function activateTab() {
   setState(tabStates.get(tab.id) ?? initialState());
   state.profile = previous.profile;
   state.settings = previous.settings;
+  state.backupDue = previous.backupDue;
   state.tabId = tab.id;
   state.url = tab.url ?? tab.pendingUrl ?? '';
   state.urlBlocked = !state.url;
-  if (!state.scanned) state.adapter = pickAdapter(state.url, state.tabId);
+  if (!state.scanned) {
+    state.adapter = pickAdapter(state.url, state.tabId);
+    await restoreProgress();
+  }
   render();
   window.scrollTo(0, scrollPositions.get(tab.id) ?? 0);
 }
@@ -78,7 +83,7 @@ if (fixedTabId === undefined) {
     if (info.windowId === panelWindowId) void activateTab();
   });
 }
-chrome.tabs.onRemoved.addListener((id) => { tabStates.delete(id); scrollPositions.delete(id); });
+chrome.tabs.onRemoved.addListener((id) => { tabStates.delete(id); scrollPositions.delete(id); adapterOverride.delete(id); });
 chrome.tabs.onUpdated.addListener(async (id, info) => {
   if (info.status !== 'loading' && !info.url) return;
   tabStates.delete(id);

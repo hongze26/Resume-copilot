@@ -45,25 +45,32 @@ const LIB_SEL = LIB_ROOTS.map(([s]) => s).join(', ');
 const ANTD_SEL = '.ant-select, .ant-picker, .ant-radio-group, .ant-checkbox-group, .ant-upload, .ant-input-number';
 const HOST_SEL = `${ANTD_SEL}, ${LIB_SEL}`;
 const POPUP_SEL =
-  '.ant-select-dropdown, .ant-picker-dropdown, .ant-cascader-dropdown, .ant-modal, [data-rc-overlay], .el-select-dropdown, .el-picker-panel, .el-cascader__dropdown, .ivu-select-dropdown, .arco-trigger-popup, .n-base-select-menu';
+  '.ant-select-dropdown, .ant-picker-dropdown, .ant-cascader-dropdown, [data-rc-overlay], .el-select-dropdown, .el-picker-panel, .el-cascader__dropdown, .ivu-select-dropdown, .arco-trigger-popup, .n-base-select-menu';
 
 /** 找控件的“根”：组件库控件的外层，或原生元素自身。 */
 function controlRoots(container: Element, skip?: string, exclude?: Element[]): Array<{ el: Element; kind: ControlKind }> {
   const out: Array<{ el: Element; kind: ControlKind }> = [];
   const seen = new Set<Element>();
   const push = (el: Element, kind: ControlKind) => {
-    if (seen.has(el)) return;
+    if (seen.has(el) || !isVisible(el)) return;
     seen.add(el);
     out.push({ el, kind });
   };
   // 自研组件（没有专门驱动的组件库）：下拉连同里面的输入框算一个控件，年 + 月下拉合成一个日期控件
   const generic = collectGeneric(container, HOST_SEL);
-  const all = container.querySelectorAll(`${HOST_SEL}, input, textarea, select, ${EDITABLE_SEL}`);
+  const all = container.querySelectorAll(`${HOST_SEL}, input, textarea, select, [role=combobox], ${EDITABLE_SEL}`);
   for (const el of Array.from(all)) {
-    if (el.closest(POPUP_SEL)) continue;
+    if (el.closest(POPUP_SEL) || (el.closest('.ant-modal') && !container.closest('.ant-modal'))) continue;
+    if (el.closest('[aria-hidden="true"]') && !el.closest(HOST_SEL)) continue;
     if (skip && el.closest(skip)) continue;
     if (exclude?.some((x) => x.contains(el))) continue;
     // 富文本编辑框（自我评价等长文本）：最外层的可编辑元素算一个长文本栏
+    if (!isEditable(el) && el.parentElement?.closest(EDITABLE_SEL)) continue;
+    if (el.matches('[role=combobox]:not(input):not(select)') && !el.closest(HOST_SEL) && !el.querySelector('input, textarea, select')) {
+      genericMeta.set(el, { type: 'select', remote: false });
+      push(el, 'select');
+      continue;
+    }
     if (isEditable(el)) {
       if (!el.parentElement?.closest(EDITABLE_SEL) && !el.closest(HOST_SEL)) push(el, 'textarea');
       continue;
@@ -169,7 +176,7 @@ export function labelOf(el: Element, input: Element | null): string {
   const id = input?.id || (el as HTMLElement).id;
   if (id) {
     const l = doc.querySelector(`label[for="${CSS.escape(id)}"]`);
-    if (l && text(l)) return text(l);
+    if (l && !l.contains(el) && text(l)) return text(l);
   }
   const lb = (input ?? el).getAttribute('aria-labelledby');
   if (lb) {
@@ -280,6 +287,13 @@ export function isEmptyControl(el: Element, kind: ControlKind): boolean {
   }
 }
 
+export function fileSlot(el: Element, label: string) {
+  if (!isTag(el, 'INPUT') || el.type !== 'file' || el.disabled || el.multiple || el.files?.length || !isVisible(el)) return;
+  const key = label.replace(/[\s＊*:：]/g, '');
+  if (/^(附件简历|简历附件|简历|个人简历|上传简历|简历PDF|简历[(（]PDF[)）])$/i.test(key)) return 'resume';
+  if (/^(证件照|本人证件照|个人证件照|上传证件照)$/.test(key)) return 'portrait';
+}
+
 function placeholderOption(o: HTMLOptionElement): boolean {
   return o.value === '' || /^(?:[-—\s]*请选择(?:一项|一个选项)?[-—… .\s]*|[-—\s]*(?:please select|select an option|choose an option)[-—… .\s]*)$/i.test(text(o));
 }
@@ -340,7 +354,7 @@ function isDisabled(el: Element, input: Element | null): boolean {
   if (el.matches('.ant-select-disabled, .ant-picker-disabled, .ant-input-number-disabled, .ant-input-disabled')) return true;
   if (el.querySelector('.ant-radio-button-wrapper-disabled, .ant-radio-wrapper-disabled') && !el.querySelector('.ant-radio-button-wrapper:not(.ant-radio-button-wrapper-disabled), .ant-radio-wrapper:not(.ant-radio-wrapper-disabled)')) return true;
   if ((el as HTMLInputElement).disabled) return true;
-  if (el.closest('fieldset[disabled]')) return true;
+  if (el.closest('fieldset[disabled], [aria-disabled=true]')) return true;
   if (el.matches('.is-disabled, .ivu-select-disabled, .ivu-date-picker-disabled, .arco-select-disabled, .arco-picker-disabled, .n-select--disabled, [aria-disabled="true"]')) return true;
   return false;
 }
@@ -434,9 +448,11 @@ function describeContainer(site: SiteDom, sections: SectionHandle[], c: Containe
         el.getAttribute('aria-required') === 'true' ||
         !!hintedItem?.querySelector('[class*="required"]'),
       disabled: isDisabled(el, input),
-      readonly: !!(input as HTMLInputElement | null)?.readOnly,
+      readonly: !!(input as HTMLInputElement | null)?.readOnly || el.getAttribute('aria-readonly') === 'true',
       isEmpty: isEmptyControl(el, kind),
       options,
+      ...(kind === 'upload' ? { fileSlot: fileSlot(el, finalLabel) } : {}),
+      ...(gm?.type === 'select' ? { passiveSelect: true } : {}),
       optionsPartial: partial,
       ...(gm?.type === 'ym' ? { datePrecision: 'month' as const, hasPresentOption: !!gm.present } : {}),
       ...(nativeDate ? { datePrecision: nativeDate, hasPresentOption: false } : {}),
@@ -474,20 +490,20 @@ export function scan(site: SiteDom, opts: { sectionKey?: string } = {}, controls
 export function relocate(site: SiteDom, key: string): Element | undefined {
   const r = registry.get(key);
   if (!r) return undefined;
-  if (r.el.isConnected) return r.el;
+  if (r.el.isConnected) return isVisible(r.el) ? r.el : undefined;
+  const matches: Element[] = [];
   const sections = site.findSections();
   let n = 0;
   for (const c of site.containers(sections, r.sectionKey)) {
     if (c.formIndex !== r.formIndex) continue;
     for (const { d, el, kind } of describeContainer(site, sections, c, () => n++)) {
       if (d.sectionKey !== r.sectionKey) continue;
-      if (r.id ? d.id === r.id : d.label === r.label && kind === r.kind) {
-        registry.set(key, { ...r, el, kind });
-        return el;
-      }
+      if (kind === r.kind && d.label === r.label && (!r.id || d.id === r.id)) matches.push(el);
     }
   }
-  return undefined;
+  if (matches.length !== 1) return;
+  r.el = matches[0];
+  return r.el;
 }
 
 /**

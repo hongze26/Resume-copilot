@@ -9,6 +9,7 @@ import { coreLabel, norm } from '../normalize/text';
 import { bestMatch, levelFromScore, type MatchEvidence } from '../matcher/score';
 import { guessCollection, RULES_BY_KEY, type PathRule } from '../matcher/semantic';
 import type { CustomField, EducationRecord, Profile, RecordCollection, Region, Sensitivity } from '../profile/types';
+import { identityNumber, privateField } from './protected';
 import { maskIdNumber } from '../profile/mask';
 import type { Candidate, FieldDescriptor, FillValue, Level, PlanItem, SkipReason } from './types';
 
@@ -19,7 +20,8 @@ export interface PlanContext {
   collection?: RecordCollection | 'single';
   /** 绑定的档案记录（防混填：一次只用一条记录） */
   record?: Record<string, unknown> & { id: string };
-  allowOverwrite?: boolean;
+  /** 本人扫描后，只针对有匹配且可改用档案值的字段读取。 */
+  currentValues?: Record<string, string>;
 }
 
 const LEVEL_RANK: Record<Level, number> = { high: 3, medium: 2, low: 1, skip: 0 };
@@ -345,6 +347,13 @@ function valueFor(rule: PathRule, raw: unknown, f: FieldDescriptor, fr: FieldRul
       const text = String(raw);
       if (isChoice(f.kind)) {
         const o = enumOutcome(f, [text], text, rule.sensitivity, options, partial);
+        if (rule.key === 'education.rank' && f.passiveSelect && !options?.length) {
+          const pct = rankPercent(text);
+          if (pct !== undefined) return {
+            level: 'medium', derived: true, reasons: ['填写时选能包含这个排名的最小百分比档位，请核对'],
+            candidates: [{ value: { t: 'option', text, rankPercent: pct }, display: text }],
+          };
+        }
         if (rule.key === 'education.rank' && o.level === 'skip') return rankOutcome(f, text, options) ?? o;
         return o;
       }
@@ -558,6 +567,11 @@ export function buildPlan(fields: FieldDescriptor[], ctx: PlanContext): PlanItem
       items.push({ ...base, level: 'skip', skipReason: 'locked', reasons: [fr?.note ?? '网站已锁定该字段（实名信息等），工具不写入'] });
       return;
     }
+    if (identityNumber(f)) {
+      items.push({ ...base, level: 'skip', skipReason: 'manual', sensitivity: 'high', reasons: ['证件号由本人填写'],
+        ...copyFor(RULES_BY_KEY['basic.idNumber'], ctx.profile.basic.idNumber) });
+      return;
+    }
     if (fr?.manual) {
       items.push({ ...base, level: 'skip', skipReason: 'manual', reasons: [fr.manual], ...copyHint(f, fr, scope) });
       return;
@@ -572,6 +586,10 @@ export function buildPlan(fields: FieldDescriptor[], ctx: PlanContext): PlanItem
     let fallbackRecord: (Record<string, unknown> & { id: string }) | undefined;
     if (fr?.path?.startsWith('custom.')) {
       const c = adapterCustomField(fr.path, f, ctx.profile);
+      if (privateField(f)) {
+        items.push({ ...base, level: 'skip', skipReason: 'manual', sensitivity: 'high', reasons: ['个人敏感信息不使用自定义对应'] });
+        return;
+      }
       if (!c) {
         items.push({ ...base, path: fr.path, level: 'skip', skipReason: 'no-profile-value', reasons: [`网页的“${f.label.trim()}”原本对应档案里的一个自定义字段，但档案里已经没有它了；请在档案管理的“自定义字段”里加回来`] });
         return;
@@ -584,7 +602,7 @@ export function buildPlan(fields: FieldDescriptor[], ctx: PlanContext): PlanItem
       fieldLevel = 'high';
       reasons.push(`网页的“${f.label.trim()}”对应档案里的“${fieldName(rule)}”（${ctx.adapter?.name ?? '本网站'}专用对应表）`);
     } else {
-      const bm = bestMatch(f, scope, scope === 'single' ? customRules : []);
+      const bm = bestMatch(f, scope, scope === 'single' && !privateField(f) ? customRules : []);
       let ev: MatchEvidence | undefined = bm.evidence;
       // 没有分区块的报名表（个人信息和学校、专业混在一张表里）：单项信息里对不上时，按最高学历那一条对应教育信息
       if (scope === 'single' && !ctx.record && (!ev || levelFromScore(ev.score) === 'low')) {
@@ -600,6 +618,10 @@ export function buildPlan(fields: FieldDescriptor[], ctx: PlanContext): PlanItem
         return;
       }
       rule = ev.rule;
+      if (rule.key.startsWith('custom.')) {
+        const custom = ctx.profile.custom?.find((c) => rule?.key === `custom.${c.id}`);
+        if (custom?.id.startsWith('hand-') && custom.sensitivity !== 'high') rule = customRule(custom, 'medium');
+      }
       score = ev.score;
       fieldLevel = levelFromScore(ev.score);
       reasons.push(`网页的“${f.label.trim()}”应该是档案里的“${fieldName(rule)}”：`, ...ev.reasons);
@@ -652,7 +674,9 @@ export function buildPlan(fields: FieldDescriptor[], ctx: PlanContext): PlanItem
       return;
     }
     const copy = copyFor(rule, raw);
-    if (!f.isEmpty && !ctx.allowOverwrite && rule.valueType !== 'manual') {
+    const current = ctx.currentValues?.[f.key];
+    const compare = !f.isEmpty && !!current && rule.sensitivity !== 'high' && !privateField(f) && rule.valueType !== 'manual';
+    if (!f.isEmpty && !compare && rule.valueType !== 'manual') {
       items.push({ ...base, path, recordId: record?.id, level: 'skip', skipReason: 'has-value', sensitivity: rule.sensitivity, reasons: [...reasons, '网页上这一栏已经有内容，不覆盖'], ...copy });
       return;
     }
@@ -663,6 +687,21 @@ export function buildPlan(fields: FieldDescriptor[], ctx: PlanContext): PlanItem
       return;
     }
     const vo = valueFor(rule, raw, fd, fr, ctx, record);
+    let conflict: string | undefined;
+    if (compare) {
+      const proposed = vo.value ?? (vo.candidates?.length === 1 ? vo.candidates[0].value : undefined);
+      const matches = proposed && (
+        ('text' in proposed && [proposed.text, ...(('accept' in proposed && proposed.accept) || [])].some((t) => norm(t) === norm(current))) ||
+        (proposed.t === 'remote-option' && proposed.accept.includes(current)) ||
+        (proposed.t === 'date' && JSON.stringify(parseDate(current)) === JSON.stringify(proposed.date))
+      );
+      if (!proposed || matches || vo.level === 'skip') {
+        items.push({ ...base, path, level: 'skip', skipReason: 'has-value', sensitivity: rule.sensitivity,
+          reasons: [matches ? '网页与档案一致' : '网页已有内容，保留原值'], ...copy });
+        return;
+      }
+      conflict = current;
+    }
     let level = vo.level === 'skip' ? 'skip' : minLevel(fieldLevel, vo.level);
     let value = vo.value;
     let candidates = vo.candidates;
@@ -679,6 +718,7 @@ export function buildPlan(fields: FieldDescriptor[], ctx: PlanContext): PlanItem
     items.push({
       ...base,
       kind,
+      conflict,
       path,
       recordId: record?.id,
       level,
@@ -730,7 +770,8 @@ export function isQuietSkip(it: PlanItem): boolean {
 export function groupForReview(items: PlanItem[]): ReviewGroups {
   const g: ReviewGroups = { review: [], sure: [], todo: [], quiet: [] };
   for (const it of items) {
-    if (it.level === 'high') g.sure.push(it);
+    if (it.conflict) g.review.push(it);
+    else if (it.level === 'high') g.sure.push(it);
     else if (it.level === 'medium') g.review.push(it);
     else if (isQuietSkip(it)) g.quiet.push(it);
     else g.todo.push(it);

@@ -24,10 +24,16 @@
     <div class="banner banner-warn page-banner">
       档案保存在这台电脑的浏览器里；大模型识别仅在你确认后发送简历文字或你选的截图。<strong>卸载扩展会清除档案</strong>，请先点“导出备份”。
     </div>
+    <section id="onboarding" class="card onboarding" hidden>
+      <div><strong>第一次用？拿虚构简历练习</strong>
+      <p>① 载入示例　→　② 打开内置表单　→　③ 预览并试填。练习不会改动档案。</p></div>
+      <button id="practice" class="btn btn-primary">用示例打开练习表单</button>
+    </section>
     <div id="save-info" class="save-info banner" role="status" aria-live="polite" data-testid="save-info"></div>
     <div id="issues" class="issues"></div>
     <form id="form" class="layout">
       <div class="sidebar">
+        <details id="attachments" class="card"></details>
         <div id="custom-fields" class="custom-fields"></div>
         <section class="source card" aria-labelledby="source-title">
           <h2 id="source-title">简历原文对照</h2>

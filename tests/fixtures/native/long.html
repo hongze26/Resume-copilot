@@ -1,0 +1,22 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>单页校招申请</title>
+<form>
+  <h2>基本信息</h2>
+  <label for="name">姓名</label><input id="name" value="网站原值">
+  <label for="mail">邮箱</label><input id="mail" value="old@example.com">
+  <label for="phone">手机号码</label><input id="phone" value="13900000001">
+  <label for="extra">到岗说明</label><input id="extra">
+  <label for="cv">简历附件</label><input id="cv" type="file" accept=".pdf">
+  <label for="id">身份证扫描件</label><input id="id" type="file">
+  <input type="hidden" aria-label="隐藏域"><input hidden aria-label="隐藏栏目">
+  <h2>教育背景</h2>
+  <label for="major">专业名称</label><input id="major" value="错误专业">
+  <label for="start">入学时间</label><input id="start" type="month" value="2020-09">
+  <button type="button">添 加</button><button type="submit">提 交</button>
+</form>
+<script>
+  window.__fixture = {saveClicks: 0, submitEvents: 0};
+  document.querySelectorAll('button').forEach(b => b.onclick = () => window.__fixture.saveClicks++);
+  document.querySelector('form').onsubmit = e => { e.preventDefault(); window.__fixture.submitEvents++; };
+</script>

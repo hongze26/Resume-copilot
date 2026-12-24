@@ -7,7 +7,7 @@ import type { DateParts } from '../../core/normalize/date';
 import { ranked } from '../../core/normalize/similar';
 import { norm } from '../../core/normalize/text';
 import type { FillValue, ProbeResult } from '../../core/plan/types';
-import { blurEl, fireKey, fireMouse, focusEl, isVisible, safeClick, setNativeValue, settle, sleep, text } from '../dom';
+import { blurEl, fireKey, focusEl, isVisible, safeClick, setNativeValue, settle, sleep, text } from '../dom';
 import { genericMeta, shownText, snapshotGeneric, type GenericMeta } from '../generic-kit';
 import { fail, OK, type DriverResult } from './common';
 
@@ -72,7 +72,7 @@ function optionEls(popup: Element, meta: SelMeta): Element[] {
   if (!list.length) list = leafRows(popup);
   return list.filter((o) => {
     const t = text(o);
-    return !!t && !ACTION_TEXT.test(t) && !EMPTY_TEXT.test(t);
+    return !o.closest('[aria-disabled=true], :disabled, .is-disabled') && !!t && !ACTION_TEXT.test(t) && !EMPTY_TEXT.test(t);
   });
 }
 
@@ -89,11 +89,13 @@ class PopupWatch {
   private added = new Set<Element>();
   private changed = new Set<Element>();
   private obs: MutationObserver;
+  private existing: Set<Element>;
   constructor(
     private root: Element,
     private trg: Element,
     private meta: SelMeta,
   ) {
+    this.existing = new Set(qs(root.ownerDocument, meta.popup ?? '[role=listbox]').filter(isVisible));
     this.obs = new MutationObserver((recs) => {
       for (const r of recs) {
         if (r.type === 'childList') r.addedNodes.forEach((n) => n.nodeType === 1 && this.added.add(n as Element));
@@ -109,12 +111,20 @@ class PopupWatch {
   find(): Element | null {
     const doc = this.root.ownerDocument;
     const usable = (e: Element) => e.isConnected && e !== this.trg && !e.contains(this.trg) && !this.trg.contains(e) && !e.closest('[data-rc-overlay]') && isVisible(e);
-    const hinted = qs(doc, this.meta.popup).filter(usable);
+    const linked = this.trg.getAttribute('aria-controls') ?? this.trg.getAttribute('aria-owns');
+    if (linked) {
+      const popup = doc.getElementById(linked);
+      if (popup && usable(popup)) return popup;
+      if (popup) return null;
+    }
+    const hinted = qs(doc, this.meta.popup ?? '[role=listbox]').filter((e) => !this.existing.has(e) && usable(e));
     if (hinted.length) return hinted.sort((a, b) => distance(a, this.root) - distance(b, this.root))[0];
     const cands: Element[] = [];
+    const candidate = (e: Element) => usable(e) && !Array.from(this.existing).some((p) => p.contains(e)) &&
+      !e.closest('[role=alert], [role=status], form button') && !e.querySelector('form, textarea, input:not([type=hidden])');
     // 组件里面新增的节点必须是浮层（否则可能是刚显示出来的已选值）；组件外面只改了样式的也必须是浮层
-    for (const e of this.added) if (usable(e) && (!this.root.contains(e) || floatingish(e))) cands.push(e);
-    for (const e of this.changed) if (usable(e) && !this.root.contains(e) && floatingish(e)) cands.push(e);
+    for (const e of this.added) if (candidate(e) && (!this.root.contains(e) || floatingish(e))) cands.push(e);
+    for (const e of this.changed) if (candidate(e) && !this.root.contains(e) && floatingish(e)) cands.push(e);
     const outer = cands.filter((c) => !cands.some((o) => o !== c && o.contains(c)));
     const withOptions = outer.filter((c) => optionEls(c, this.meta).length > 0);
     if (!withOptions.length) return null;
@@ -125,7 +135,12 @@ class PopupWatch {
 async function openPopup(root: Element, meta: SelMeta): Promise<{ watch: PopupWatch; popup: Element | null }> {
   const trg = trigger(root);
   const watch = new PopupWatch(root, trg, meta);
-  safeClick(trg);
+  try {
+    safeClick(trg);
+  } catch (error) {
+    watch.stop();
+    throw error;
+  }
   const start = Date.now();
   while (Date.now() - start < OPEN_TIMEOUT) {
     await sleep(60);
@@ -136,7 +151,7 @@ async function openPopup(root: Element, meta: SelMeta): Promise<{ watch: PopupWa
 }
 
 /** 等选项列表不再变化；返回当前弹层里的选项。 */
-async function settledOptions(watch: PopupWatch, meta: SelMeta, timeout: number, needSome: boolean): Promise<Element[]> {
+async function settledOptions(watch: PopupWatch, meta: SelMeta, timeout: number, ready?: (options: Element[]) => boolean): Promise<Element[]> {
   const deadline = Date.now() + timeout;
   let last = '\u0000';
   let since = Date.now();
@@ -148,19 +163,19 @@ async function settledOptions(watch: PopupWatch, meta: SelMeta, timeout: number,
     if (sig !== last) {
       last = sig;
       since = Date.now();
-    } else if (Date.now() - since >= 250 && (opts.length > 0 || !needSome)) break;
+    } else if (Date.now() - since >= 250 && (!ready || ready(opts))) return opts;
     await sleep(80);
   }
-  return opts;
+  return ready && Date.now() - since < 250 ? [] : opts;
 }
 
 async function closePopup(root: Element, watch: PopupWatch | undefined): Promise<void> {
   const trg = trigger(root);
   const open = () => (watch ? !!watch.find() : false);
-  if (watch && !open()) return;
+  if (watch && !open() && root.ownerDocument.activeElement !== trg) return;
   // 先点页面空白处（事件目标是 body，不会被当成点了弹窗遮罩）
   const body = root.ownerDocument.body;
-  for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) fireMouse(body, t);
+  safeClick(body);
   blurEl(trg);
   await sleep(120);
   if (!open()) return;
@@ -179,13 +194,16 @@ function clearTyped(trg: HTMLElement): void {
 
 async function choose(root: Element, meta: SelMeta, option: Element, watch: PopupWatch): Promise<DriverResult> {
   const label = text(option);
-  (option as HTMLElement).scrollIntoView?.({ block: 'nearest' });
-  safeClick(option);
+  // 候选只剩一个时，“只含这段文字的最高一层”会是装选项的列表；点最里面那层，事件会冒泡到真正的选项上
+  let target = option;
+  for (let c = target.firstElementChild; c && isVisible(c) && text(c) === label; c = target.firstElementChild) target = c;
+  target.scrollIntoView?.({ block: 'nearest' });
+  safeClick(target);
   await settle(120);
   await closePopup(root, watch);
   const shown = norm(shownText(root, meta.popup));
   const want = norm(label);
-  if (shown && (shown === want || shown.includes(want))) return OK;
+  if (shown && shown === want) return OK;
   return fail('verify-failed', '点了选项，但网页上没显示出来');
 }
 
@@ -196,12 +214,13 @@ interface SelectOpts {
   remote?: boolean;
   /** 选项文字以目标结尾也算（专业分类路径） */
   suffix?: boolean;
+  rankPercent?: number;
 }
 
 /** 在一个自研下拉里选中文字等于 want 之一的选项。 */
 async function fillSelect(root: Element, meta: SelMeta, want: string[], o: SelectOpts = {}): Promise<DriverResult> {
   const trg = trigger(root) as HTMLInputElement;
-  if (trg.disabled) return fail('locked');
+  if (trg.disabled || root.matches('[aria-disabled=true]')) return fail('locked');
   const acc = [...new Set(want.map(norm).filter(Boolean))];
   if (!acc.length) return fail('no-profile-value');
   const current = norm(shownText(root, meta.popup));
@@ -213,13 +232,22 @@ async function fillSelect(root: Element, meta: SelMeta, want: string[], o: Selec
   const typable = trg.tagName === 'INPUT' && !trg.readOnly;
   const { watch, popup } = await openPopup(root, meta);
   try {
-    if (!popup && !typable) return fail('timeout', '点了这一栏，但没有弹出选项');
-    let opts = popup ? await settledOptions(watch, meta, 600, false) : [];
+    if (!popup && !typable) {
+      await closePopup(root, watch);
+      return fail('timeout', '点了这一栏，但没有弹出选项');
+    }
+    let opts = popup && !o.remote ? await settledOptions(watch, meta, 900) : [];
+    if (o.rankPercent !== undefined) {
+      const buckets = opts.map((el) => Number(norm(text(el)).match(/^前(\d+(?:\.\d+)?)%$/)?.[1]))
+        .filter((n) => n >= o.rankPercent!).sort((a, b) => a - b);
+      if (buckets.length) acc.push(`前${buckets[0]}%`);
+    }
     let hit = hits(opts);
     if (hit.length === 0 && typable && o.search) {
-      focusEl(trg);
+      if (trg.ownerDocument.activeElement !== trg || !trg.ownerDocument.hasFocus()) focusEl(trg);
       setNativeValue(trg, o.search);
-      opts = await settledOptions(watch, meta, o.remote ? REMOTE_TIMEOUT : SEARCH_TIMEOUT, true);
+      trg.dispatchEvent(new KeyboardEvent('keyup', { key: o.search.slice(-1), bubbles: true }));
+      opts = await settledOptions(watch, meta, o.remote ? REMOTE_TIMEOUT : SEARCH_TIMEOUT, (list) => hits(list).length > 0);
       hit = hits(opts);
     }
     if (hit.length === 1) return await choose(root, meta, hit[0], watch);
@@ -288,7 +316,7 @@ export async function driveGeneric(el: Element, _kind: string, value: FillValue)
   const sm: SelMeta = { popup: meta.popup, option: meta.option };
   switch (value.t) {
     case 'option':
-      return fillSelect(el, sm, [value.text, ...(value.accept ?? [])], { search: value.search ?? value.text, remote: meta.remote, suffix: value.match === 'suffix' });
+      return fillSelect(el, sm, [value.text, ...(value.accept ?? [])], { search: value.search ?? value.text, remote: meta.remote, suffix: value.match === 'suffix', rankPercent: value.rankPercent });
     case 'remote-option':
       return fillSelect(el, sm, value.accept.length ? value.accept : [value.query], { search: value.query, remote: true });
     case 'radio':
@@ -332,7 +360,7 @@ export async function probeGeneric(el: Element, _kind: string): Promise<Partial<
   const { watch, popup } = await openPopup(el, sm);
   try {
     if (!popup) return {};
-    const opts = await settledOptions(watch, sm, 500, false);
+    const opts = await settledOptions(watch, sm, 700);
     const texts = [...new Set(opts.map(text))];
     return texts.length ? { options: texts, optionsPartial: texts.length >= 100 } : {};
   } finally {

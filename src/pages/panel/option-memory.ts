@@ -26,7 +26,7 @@ export async function restoreOptions(url: string, plans: FormPlan[]): Promise<vo
     item.level = 'medium';
     item.candidates = [{ value, display: label }];
     item.reasons.push('上次在这个网站为同一档案值确认过此选项');
-    plan.choices.set(item.fieldKey, { checked: true, value });
+    plan.choices.set(item.fieldKey, { checked: !item.conflict, value });
     (plan.remembered ??= new Map()).set(item.fieldKey, key);
   }
 }

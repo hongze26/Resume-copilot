@@ -33,7 +33,9 @@ for (const f of walk('src', ['.ts'])) {
       if (line.trim().startsWith('//')) return;
       if (NET.test(line) && !ALLOWED_NET.has(f.replaceAll('\\', '/'))) fail(`${f}:${i + 1} 出现网络 API：${line.trim()}`);
       const url = line.match(/https?:\/\/[^\s'"`)]+/);
-      if (url && !/^https?:\/\/\*\//.test(url[0])) fail(`${f}:${i + 1} 出现外部地址：${url[0]}`);
+      const issueLink = f.replaceAll('\\', '/') === 'src/pages/panel/field-actions.ts' &&
+        line.trim() === "const issue = new URL('https://github.com/hongze26/Resume-copilot/issues/new');";
+      if (url && !issueLink && !/^https?:\/\/\*\//.test(url[0])) fail(`${f}:${i + 1} 出现外部地址：${url[0]}`);
     });
 }
 
@@ -41,7 +43,7 @@ for (const f of walk('src', ['.ts'])) {
 const manifest = JSON.parse(readFileSync(join(dist, 'manifest.json'), 'utf8'));
 const csp = manifest.content_security_policy?.extension_pages ?? '';
 const connect = csp.split(';').map((s) => s.trim()).find((s) => s.startsWith('connect-src '));
-if (connect !== "connect-src 'self' https: http://localhost:* http://127.0.0.1:* http://[::1]:*") fail(`CSP 连接范围不符合发布配置：${connect}`);
+if (connect !== "connect-src 'self' https: http://localhost:* http://127.0.0.1:*") fail(`CSP 连接范围不符合发布配置：${connect}`);
 if (/unsafe-eval|unsafe-inline/.test(csp)) fail('CSP 不允许 unsafe-eval / unsafe-inline');
 if (manifest.host_permissions?.length) fail(`发布产物不应包含 host_permissions：${manifest.host_permissions}`);
 if (manifest.externally_connectable) fail('不应声明 externally_connectable');

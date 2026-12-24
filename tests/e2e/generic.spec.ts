@@ -15,7 +15,10 @@ test('通用页面：先预览，高置信默认勾选，确认后才填写', as
   expect(await level('证件号码（选填）')).not.toBe('高');
   expect(await level('入学/毕业时间')).toBe('低');
   expect(await level('工作年限')).toBe('低');
-  expect(await level('籍贯')).toBe('跳过'); // 已有内容，默认不覆盖
+  // 已有内容：列出两边的值，不勾选就不覆盖
+  const native = panel.getByLabel('改用档案值“籍贯”');
+  await expect(native).toHaveCount(1);
+  await expect(native).not.toBeChecked();
   expect(await level('姓名')).toBe('高');
   expect(await page.evaluate(() => (window as unknown as { __submits?: number }).__submits ?? 0)).toBe(0);
 });

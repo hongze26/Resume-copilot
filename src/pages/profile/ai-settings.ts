@@ -88,7 +88,8 @@ export async function initAi(getText: () => string, onResult: (result: ParseResu
         say(`已识别 ${got.result.fields.length} 个字段、${got.result.records.length} 条记录${left}；请预览核对后合并。`);
         onResult(got.result, got.text);
       } catch (e) {
-        say(ctl.signal.aborted ? '识别已取消或超时；档案未修改。' : e instanceof Error ? e.message : '识别失败');
+        const message = ctl.signal.aborted ? '识别已取消或超时' : e instanceof Error ? e.message : '识别失败';
+        say(message + (images.length ? '。可改用文字识别。' : '。可点“查看识别结果”继续使用本机识别。'));
       } finally {
         clearTimeout(timer);
         controller = undefined;

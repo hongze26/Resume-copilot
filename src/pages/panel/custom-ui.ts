@@ -67,6 +67,13 @@ export async function editFieldMapping(
   });
   if (path === undefined || (!path && !existing) || !isCurrent()) return;
   const defs = await loadCustomAdapters();
+  const def = mapField(defs, adapterId, host, title, collection, field, path);
+  await saveCustomAdapters([def, ...defs.filter((d) => d.id !== def.id)]);
+  return def;
+}
+
+export function mapField(defs: CustomAdapterDef[], adapterId: string | undefined, host: string, title: string,
+  collection: CustomCollection, field: FieldDescriptor, path: string): CustomAdapterDef {
   const now = new Date().toISOString();
   const def = defs.find((d) => d.id === adapterId) ?? {
     id: newCustomId(), name: host, hosts: [host], createdAt: now, updatedAt: now, sections: [], fields: [],
@@ -79,7 +86,6 @@ export async function editFieldMapping(
   def.fields = def.fields.filter((f) => !(f.section === sec.key && (f.label === field.label || (!!field.id && f.id === field.id))));
   if (path) def.fields.push({ section: sec.key, label: field.label, path });
   def.updatedAt = now;
-  await saveCustomAdapters([def, ...defs.filter((d) => d.id !== def.id)]);
   return def;
 }
 
@@ -322,7 +328,7 @@ export async function openReview(def: CustomAdapterDef, dropped: string[], onSav
               f.path = `custom.${id}`;
             }
           }
-          return { ...p, custom: list };
+          return { ...p, custom: list, meta: { ...p.meta, reviewedAt: null, updatedAt: new Date().toISOString() } };
         });
       } catch (e) {
         toast(e instanceof Error ? e.message : String(e), 'error');

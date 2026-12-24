@@ -12,8 +12,10 @@ export const MIGRATIONS: Record<number, Migration> = {
     const now = new Date().toISOString();
     const out: Record<string, unknown> = { ...p, schemaVersion: 1 };
     out.meta = { createdAt: now, updatedAt: now, reviewedAt: null, source: 'json-import' };
+    if (p.education != null && !Array.isArray(p.education)) throw new MigrationError('旧档案的教育经历应为列表');
     const edu = Array.isArray(p.education) ? (p.education as Record<string, unknown>[]) : [];
     out.education = edu.map((e) => {
+      if (!e || typeof e !== 'object' || Array.isArray(e)) throw new MigrationError('旧档案的教育经历格式不正确');
       const { schoolName, ...rest } = e;
       return schoolName !== undefined && rest.school === undefined ? { ...rest, school: schoolName } : rest;
     });

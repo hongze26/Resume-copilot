@@ -1,10 +1,11 @@
 // 扫描 → 计划 → 填写 → 撤销 的流程（内置适配器与通用页面共用）。
 import { ADAPTERS } from '../../adapters/registry';
 import { MSG_VERSION, type Response } from '../../core/messages';
+import { privateField } from '../../core/plan/protected';
 import { buildPlan } from '../../core/plan/plan';
 import type { ExecItem, ExecResult, FieldDescriptor, FillValue, PlanItem } from '../../core/plan/types';
 import { toast } from '../shared/ui';
-import { state, pickAdapter, domId, applySections, splitGroupId, currentDef, inlineGroups, isGenericFlow, type Choice, type FormPlan } from './state';
+import { state, working, pickAdapter, domId, applySections, splitGroupId, currentDef, inlineGroups, isGenericFlow, type Choice, type FormPlan } from './state';
 import { anchorOf, setPendingFocus } from './scroll';
 import { send, ensureContent } from './bridge';
 import { sectionCollection, boundRecord, orderedRecords } from './records';
@@ -26,14 +27,14 @@ export function planFor(sectionKey: string, formIndex: number, fields: FieldDesc
           adapter: state.adapter,
           collection: col ?? 'single',
           record,
-          allowOverwrite: state.settings?.allowOverwrite,
+          currentValues: state.currentValues,
         });
   const choices = new Map<string, Choice>();
   // “高”默认勾选；“中”大致相同也先填上（选第一个候选、日期按 1 日补齐），本人之后在网页上核对。
   // 自我评价等长文本有多段可选时不替本人挑。
   for (const it of items) {
     const pick = it.value ?? (it.level === 'medium' && it.needsDetail !== 'option' && it.candidates?.length && (!it.longtext || it.candidates.length === 1) ? it.candidates[0].value : undefined);
-    choices.set(it.fieldKey, { checked: (it.level === 'high' || it.level === 'medium') && !!pick, value: pick });
+    choices.set(it.fieldKey, { checked: !it.conflict && (it.level === 'high' || it.level === 'medium') && !!pick, value: pick });
   }
   if (record && !inline) state.activeRecord.set(sectionKey, record.id);
   return { id: `${sectionKey}:${formIndex}`, sectionKey, formIndex, record, items, choices, state: 'preview', runIds: [] };
@@ -52,6 +53,7 @@ export function groupFields(fields: FieldDescriptor[]): Map<string, FieldDescrip
 /** 预计划 → 探测已匹配的下拉/日期 → 合并 → 正式计划。 */
 export async function probeAndMerge(fields: FieldDescriptor[], plannedItems: PlanItem[]): Promise<FieldDescriptor[]> {
   const keys = plannedItems
+    .filter((it) => state.settings?.aiEnumPick || !fields.find((f) => f.key === it.fieldKey)?.passiveSelect)
     .filter((it) => it.path && (it.level === 'high' || it.level === 'medium') && (it.kind === 'select' || it.kind === 'date' || it.kind === 'date-range'))
     .map((it) => it.fieldKey);
   if (keys.length === 0) return fields;
@@ -70,6 +72,22 @@ export async function probeAndMerge(fields: FieldDescriptor[], plannedItems: Pla
   });
 }
 
+export async function readFields(keys: string[]) {
+  const response = await send<Extract<Response, { type: 'rc/read-fields' }>>({ type: 'rc/read-fields', version: MSG_VERSION, keys });
+  return response.values;
+}
+
+async function compareFields(fields: FieldDescriptor[], items: PlanItem[]) {
+  const keys = items.filter((it) => {
+    if (it.skipReason !== 'has-value' || it.sensitivity === 'high') return false;
+    const f = fields.find((f) => f.key === it.fieldKey);
+    return f && !privateField(f) && !f.manualNote && !f.disabled &&
+      (['native-select', 'select', 'remote-select', 'radio', 'radio-button'].includes(f.kind) ||
+        (!f.readonly && ['text', 'textarea', 'number', 'date'].includes(f.kind)));
+  }).map((it) => it.fieldKey);
+  if (keys.length) Object.assign(state.currentValues, await readFields(keys));
+}
+
 export async function refreshSaved(): Promise<void> {
   for (const s of state.sections) {
     if (s.mode !== 'repeat') continue;
@@ -79,15 +97,18 @@ export async function refreshSaved(): Promise<void> {
 }
 
 export async function doScan(sectionKey?: string): Promise<void> {
-  if ([...state.plans.values()].some((p) => p.state === 'running')) return;
+  if (working()) return;
   state.busy = true;
   state.error = '';
   state.pageNote = '';
   render();
   try {
     await ensureContent();
-    const builtin = ADAPTERS.find((a) => a.id === pickAdapter(state.url, state.tabId).id);
-    if (builtin) state.adapter = builtin;
+    const ping = await send<Extract<Response, { type: 'rc/ping' }>>({ type: 'rc/ping', version: MSG_VERSION });
+    state.documentId = ping.documentId;
+    // 刚保存的定制适配器（记住手填的内容时会新建）在这里生效，不必等下一次扫描
+    state.adapter = pickAdapter(state.url, state.tabId);
+    const builtin = ADAPTERS.find((a) => a.id === state.adapter!.id);
     state.fallbackGeneric = false;
     let r = await send<Extract<Response, { type: 'rc/scan' }>>({ type: 'rc/scan', version: MSG_VERSION, adapterId: domId(), sectionKey, hints: currentDef()?.hints });
     // 内置适配器在这个页面上找不到它认识的简历区块（改版、其他子页面）：改用通用识别
@@ -103,12 +124,14 @@ export async function doScan(sectionKey?: string): Promise<void> {
     await refreshSaved();
     // 扫描会重置页面上的控件登记表，所以全部计划重建
     state.plans.clear();
+    state.currentValues = {};
     // 探测到的选项、日期精度合并进字段后一起保存（大模型挑选要看选项）
     const probed = new Map<string, FieldDescriptor>();
     for (const [id, fs] of groupFields(r.fields)) {
       const [sk, fi] = splitGroupId(id);
       if (!state.adapter!.sections.find((s) => s.key === sk && s.mode !== 'manual')) continue;
       const pre = planFor(sk, fi, fs);
+      await compareFields(fs, pre.items);
       const merged = await probeAndMerge(fs, pre.items);
       for (const f of merged) probed.set(f.key, f);
       const fp = planFor(sk, fi, merged);
@@ -136,7 +159,7 @@ export function execItemsFrom(fp: FormPlan, items: PlanItem[]): ExecItem[] {
   for (const it of items) {
     const c = fp.choices.get(it.fieldKey);
     if (!c?.checked || !c.value) continue;
-    out.push({ fieldKey: it.fieldKey, label: it.label, kind: it.kind, value: c.value, dependency: it.dependency, allowOverwrite: state.settings?.allowOverwrite });
+    out.push({ fieldKey: it.fieldKey, label: it.label, kind: it.kind, value: c.value, dependency: it.dependency, expectedBefore: it.conflict });
   }
   return out;
 }
@@ -150,7 +173,36 @@ export async function runExec(fp: FormPlan, items: ExecItem[]): Promise<ExecResu
 }
 
 export async function executePlan(fp: FormPlan): Promise<void> {
-  if (!state.adapter?.allowExecute) return;
+  if (working()) return;
+  await executeOne(fp);
+}
+
+export function pagePlans(): FormPlan[] {
+  if (!isGenericFlow() || state.sections.some((s) => s.openForms > 0)) return [];
+  const plans = state.sections.flatMap((s) => [...state.plans.values()].filter((p) => p.sectionKey === s.key && p.items.length));
+  if (plans.length < 2) return [];
+  return plans.filter((fp) => fp.state === 'preview');
+}
+
+export async function executePage() {
+  if (working()) return;
+  const revision = state.pageRevision;
+  const todo = pagePlans().filter((p) => execItemsFrom(p, p.items).length);
+  state.busy = true;
+  try {
+    for (const fp of todo) {
+      if (revision !== state.pageRevision || state.plans.get(fp.id) !== fp) break;
+      await executeOne(fp);
+      if (fp.stopped || fp.results?.some((r) => r.reason === 'aborted')) break;
+    }
+  } finally {
+    state.busy = false;
+    render();
+  }
+}
+
+async function executeOne(fp: FormPlan): Promise<void> {
+  if (fp.state !== 'preview' || !state.adapter?.allowExecute) return;
   const chosen = execItemsFrom(fp, fp.items);
   if (chosen.length === 0) {
     toast('没有勾选任何字段', 'warn');
@@ -186,8 +238,9 @@ export async function executePlan(fp: FormPlan): Promise<void> {
       const oldPaths = new Set(fp.items.map((x) => x.path).filter(Boolean));
       const sr = await send<Extract<Response, { type: 'rc/scan' }>>({ type: 'rc/scan', version: MSG_VERSION, adapterId: domId(), sectionKey: fp.sectionKey, hints: currentDef()?.hints });
       const fs = sr.fields.filter((f) => f.sectionKey === fp.sectionKey && f.formIndex === fp.formIndex);
-      const context = { profile: state.profile!, adapter: state.adapter, collection: sectionCollection(fp.sectionKey) ?? ('single' as const), record: fp.record, allowOverwrite: state.settings?.allowOverwrite };
+      const context = { profile: state.profile!, adapter: state.adapter, collection: sectionCollection(fp.sectionKey) ?? ('single' as const), record: fp.record, currentValues: state.currentValues };
       const pre = buildPlan(fs, context);
+      await compareFields(fs, pre);
       const merged = await probeAndMerge(fs, pre);
       const plan2 = buildPlan(merged, context);
       restItems = [];
@@ -200,14 +253,14 @@ export async function executePlan(fp: FormPlan): Promise<void> {
             fp.additional.push(it);
             continue;
           }
-          if (it.level === 'skip' || it.level === 'low' || prev.kind !== it.kind) {
+          if (it.conflict !== prev.expectedBefore || it.label !== prev.label || it.level === 'skip' || it.level === 'low' || prev.kind !== it.kind) {
             fp.results.push({ fieldKey: it.fieldKey, label: it.label, status: 'skipped', reason: it.skipReason ?? 'low-confidence' });
             continue;
           }
           const old = fp.items.find((x) => x.fieldKey === prev.fieldKey);
           if (old) old.fieldKey = it.fieldKey;
           restItems.push({ ...prev, fieldKey: it.fieldKey });
-        } else if (!oldPaths.has(it.path) && it.level === 'high' && it.value && !it.longtext) {
+        } else if (!oldPaths.has(it.path) && it.level === 'high' && it.value && !it.longtext && !it.conflict) {
           fp.additional.push(it);
         }
       }
@@ -232,12 +285,12 @@ export async function executePlan(fp: FormPlan): Promise<void> {
 }
 
 export async function fillAdditional(fp: FormPlan, selected: PlanItem[]): Promise<void> {
-  if (state.busy || !selected.length) return;
+  if (working() || !selected.length) return;
   state.busy = true;
   render();
   try {
     const results = await runExec(fp, selected.map((it) => ({
-      fieldKey: it.fieldKey, label: it.label, kind: it.kind, value: it.value!, allowOverwrite: state.settings?.allowOverwrite,
+      fieldKey: it.fieldKey, label: it.label, kind: it.kind, value: it.value!,
     })));
     fp.results?.push(...results);
     fp.items.push(...selected);
@@ -248,7 +301,7 @@ export async function fillAdditional(fp: FormPlan, selected: PlanItem[]): Promis
 }
 
 export async function undoPlan(fp: FormPlan): Promise<void> {
-  if (state.busy) return;
+  if (working()) return;
   state.busy = true;
   render();
   try {
@@ -272,12 +325,12 @@ export async function undoPlan(fp: FormPlan): Promise<void> {
 }
 
 export async function retryWithCandidate(fp: FormPlan, res: ExecResult, cand: string, remember = false): Promise<void> {
-  if (state.busy) return;
+  if (working()) return;
   state.busy = true;
   render();
   try {
     const item = fp.items.find((x) => x.fieldKey === res.fieldKey);
-    if (!item) return;
+    if (!item || item.sensitivity === 'high') return;
     const option = schoolOption(state.url, item);
     const segments = cand.split(' / ');
     let value: FillValue = { t: 'option', text: cand, search: cand };
@@ -289,7 +342,7 @@ export async function retryWithCandidate(fp: FormPlan, res: ExecResult, cand: st
     } else if (item.kind === 'radio-button') {
       value = { t: 'radio', text: cand };
     }
-    const [result] = await runExec(fp, [{ fieldKey: res.fieldKey, label: res.label, kind: item.kind, value, allowOverwrite: state.settings?.allowOverwrite }]);
+    const [result] = await runExec(fp, [{ fieldKey: res.fieldKey, label: res.label, kind: item.kind, value, expectedBefore: item.conflict }]);
     if (!result) return;
     fp.results = (fp.results ?? []).map((x) => x.fieldKey === res.fieldKey ? result : x);
     if (remember && option && result.status === 'ok') await chrome.storage.local.set({ [option.key]: cand });
@@ -323,6 +376,7 @@ export function applyPicks(reqs: Array<PickRequest & { fieldKey: string }>, pick
 }
 
 export async function openForm(sectionKey: string): Promise<void> {
+  if (working()) return;
   state.busy = true;
   setPendingFocus(anchorOf(`sec:${sectionKey}`));
   try {
@@ -335,6 +389,7 @@ export async function openForm(sectionKey: string): Promise<void> {
     } else if (r.status === 'timeout') {
       toast('表单没有展开，请稍后重试', 'warn');
     }
+    state.busy = false;
     await doScan();
   } catch (e) {
     toast(e instanceof Error ? e.message : String(e), 'error');

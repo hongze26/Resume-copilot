@@ -32,7 +32,7 @@ export async function diagnose(site: SiteDom, adapterId: string, version: string
   // 只探测非远程的下拉和日期控件
   const keys = fields
     .filter((f) => (f.kind === 'select' || f.kind === 'date' || f.kind === 'date-range') && !f.disabled)
-    .filter((f) => !/school|major/.test(f.id ?? ''))
+    .filter((f) => !f.passiveSelect && !/school|major/.test(f.id ?? ''))
     .map((f) => f.key);
   const probes = await probe(keys, controls);
   const pmap = new Map(probes.map((p) => [p.key, p]));
@@ -54,7 +54,7 @@ export async function diagnose(site: SiteDom, adapterId: string, version: string
     version,
     adapter: adapterId,
     generatedAt: new Date().toISOString(),
-    page: location.origin + location.pathname,
+    page: location.origin,
     iframes: document.querySelectorAll('iframe').length,
     antd: !!document.querySelector('[class*="ant-form"], [class*="ant-select"]'),
     datePanelCellTitlePattern: cellTitlePattern(),
@@ -73,8 +73,8 @@ export async function diagnose(site: SiteDom, adapterId: string, version: string
         placeholder: f.placeholder,
         options: (p?.options ?? f.options)?.slice(0, 80),
         optionsPartial: p?.optionsPartial ?? f.optionsPartial,
-        datePrecision: p?.datePrecision,
-        hasPresentOption: p?.hasPresentOption,
+        datePrecision: p?.datePrecision ?? f.datePrecision,
+        hasPresentOption: p?.hasPresentOption ?? f.hasPresentOption,
       };
     }),
   };

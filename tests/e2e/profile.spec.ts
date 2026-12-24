@@ -60,7 +60,8 @@ test.describe('档案管理页', () => {
     // 导入不符合 Schema 的文件被拒绝
     const bad = writeTemp('bad.json', JSON.stringify({ schemaVersion: 1, meta: { createdAt: 'x', updatedAt: 'y' }, basic: {}, contact: {}, education: 'no' }));
     await page.locator('#import-file').setInputFiles(bad);
-    await expect(page.locator('#issues')).toContainText('需要修改');
+    await expect(page.getByText(/导入的档案有 \d+ 处格式问题，未导入/)).toBeVisible();
+    await expect(page.locator('#issues')).toBeEmpty(); // 不把坏文件的问题算到当前档案头上
     await expect(page.locator('#basic-name')).toHaveValue('旧版档案');
 
     // 删除全部（两次确认）
@@ -68,8 +69,7 @@ test.describe('档案管理页', () => {
     await page.locator('dialog').getByRole('button', { name: '继续' }).click();
     await page.locator('dialog').getByRole('button', { name: '删除全部' }).click();
     await expect(page.locator('#basic-name')).toHaveValue('');
-    const after = await page.evaluate(async () => chrome.storage.local.get(null));
-    expect(Object.keys(after)).toEqual([]);
+    await expect.poll(async () => Object.keys(await page.evaluate(async () => chrome.storage.local.get(null)))).toEqual([]);
 
     expect(externalRequests(requests)).toEqual([]);
   });
@@ -124,7 +124,8 @@ test.describe('档案管理页', () => {
     await page.getByRole('button', { name: '删除全部本地数据' }).click();
     await page.locator('dialog').getByRole('button', { name: '继续' }).click();
     await page.locator('dialog').getByRole('button', { name: '删除全部' }).click();
-    expect(Object.keys(await page.evaluate(async () => chrome.storage.local.get(null)))).toEqual([]);
+    // 删除是异步的（还要删本机附件），等它做完
+    await expect.poll(async () => Object.keys(await page.evaluate(async () => chrome.storage.local.get(null)))).toEqual([]);
 
     await page.locator('#import-file').setInputFiles(file!);
     await expect(page.locator('dialog')).toContainText('定制适配器 1 个（某企业招聘）');

@@ -82,7 +82,7 @@ export function collectGeneric(container: Element, known: string): GenericScan {
   const sel = { popup: hints?.popup, option: hints?.option };
   const roots = new Map<Element, { input: HTMLInputElement; item: Element | null }>();
   for (const input of Array.from(container.querySelectorAll('input'))) {
-    if (!textLike(input) || input.closest(known)) continue;
+    if (!textLike(input) || !isVisible(input) || input.closest(known)) continue;
     const item = closestSafe(input, hints?.item);
     const root = selectRootOf(input, item);
     if (root && !roots.has(root)) roots.set(root, { input, item });
@@ -139,7 +139,8 @@ export function collectGeneric(container: Element, known: string): GenericScan {
     if (used.has(root)) continue;
     const cls = item ? hints?.classify?.(item) : undefined;
     if (cls?.manual) continue; // 需本人完成的项：按普通输入框上报，由 manualNote 说明
-    const remote = cls?.kind ? cls.kind === 'remote-select' : !input.readOnly && /^(请输入|输入|搜索|请搜索)/.test(input.placeholder.trim());
+    const remote = !input.readOnly && (cls?.kind === 'remote-select' || input.getAttribute('aria-autocomplete') === 'list' ||
+      /^(请输入|输入|搜索|请搜索)/.test(input.placeholder.trim()));
     genericMeta.set(root, { type: 'select', remote, ...sel });
     owner.set(input, { el: root, kind: remote ? 'remote-select' : 'select' });
   }

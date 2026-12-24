@@ -21,25 +21,31 @@ async function extractPdf(buf: ArrayBuffer): Promise<ParsedText> {
   const pdfjs = await import('pdfjs-dist');
   pdfjs.GlobalWorkerOptions.workerSrc = chrome.runtime.getURL('pdf.worker.min.mjs');
   const task = pdfjs.getDocument({ data: new Uint8Array(buf), disableFontFace: true, useSystemFonts: false });
-  const doc = await task.promise;
-  const pageTexts: string[] = [];
-  for (let p = 1; p <= doc.numPages; p++) {
-    const page = await doc.getPage(p);
-    const content = await page.getTextContent();
-    type Item = { str: string; transform: number[]; width?: number; height?: number };
-    const items = (content.items as unknown[]).filter((i): i is Item => typeof (i as Item).str === 'string');
-    // 按坐标重排为阅读顺序：先按 y（从上到下），同一行按 x；两栏简历先左栏后右栏
-    const width = page.getViewport({ scale: 1 }).width;
-    pageTexts.push(pageText(items.map((it) => ({ str: it.str, x: it.transform[4], y: it.transform[5], w: it.width ?? 0, h: Math.abs(it.transform[3]) || it.height || undefined })), width));
+  try {
+    const doc = await task.promise;
+    const pageTexts: string[] = [];
+    for (let p = 1; p <= doc.numPages; p++) {
+      const page = await doc.getPage(p);
+      const content = await page.getTextContent();
+      type Item = { str: string; transform: number[]; width?: number; height?: number };
+      const items = (content.items as unknown[]).filter((i): i is Item => typeof (i as Item).str === 'string');
+      // 按坐标重排为阅读顺序：先按 y（从上到下），同一行按 x；两栏简历先左栏后右栏
+      const width = page.getViewport({ scale: 1 }).width;
+      pageTexts.push(pageText(items.map((it) => ({ str: it.str, x: it.transform[4], y: it.transform[5], w: it.width ?? 0, h: Math.abs(it.transform[3]) || it.height || undefined })), width));
+    }
+    const text = pageTexts.join('\n\n').replace(/[ \t]+\n/g, '\n');
+    const numPages = doc.numPages;
+    return {
+      text,
+      pages: numPages,
+      warning: text.trim().length < 20 ? '没有提取到文字：这可能是扫描版（图片）PDF。当前版本不做 OCR，请手动录入。' : undefined,
+    };
+  } catch (error) {
+    if (error instanceof Error && error.name === 'PasswordException') throw new Error('PDF 有密码保护，请解锁后再导入');
+    throw new Error('无法读取 PDF，请检查文件是否完整，或另存为 PDF 后重试');
+  } finally {
+    await task.destroy();
   }
-  const text = pageTexts.join('\n\n').replace(/[ \t]+\n/g, '\n');
-  const numPages = doc.numPages;
-  await task.destroy();
-  return {
-    text,
-    pages: numPages,
-    warning: text.trim().length < 20 ? '没有提取到文字：这可能是扫描版（图片）PDF。当前版本不做 OCR，请手动录入。' : undefined,
-  };
 }
 
 async function extractDocx(buf: ArrayBuffer): Promise<ParsedText> {
@@ -53,7 +59,9 @@ async function extractDocx(buf: ArrayBuffer): Promise<ParsedText> {
   } catch {
     // 转 HTML 失败时退回纯文字提取
   }
-  const r = await mammoth.extractRawText({ arrayBuffer: buf });
+  const r = await mammoth.extractRawText({ arrayBuffer: buf }).catch(() => {
+    throw new Error('无法读取 Word 文件，请确认未加密，或另存为 .docx 后重试');
+  });
   const text = r.value.replace(/\n{3,}/g, '\n\n');
   return { text, warning: text.trim().length < 20 ? '没有提取到文字：这份 Word 里可能只有图片。当前版本不做 OCR，请手动录入，或截图后用“截图 / 补充内容识别”。' : undefined };
 }

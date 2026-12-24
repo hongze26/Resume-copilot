@@ -1,6 +1,8 @@
 // chrome.storage.local 读写（不使用 storage.sync）。
+import { validateProfile } from '../../core/profile/validate';
 import type { Profile } from '../../core/profile/types';
 import { mergeCustomDefs, type CustomAdapterDef } from '../../adapters/custom';
+import { attachment } from './attachments';
 import type { BackupExtras } from './backup';
 
 const PROFILE_KEY = 'profile';
@@ -9,7 +11,6 @@ const CUSTOM_KEY = 'customAdapters';
 export const SCHOOL_OPTION_PREFIX = 'schoolOption:';
 
 export interface Settings {
-  allowOverwrite: boolean; // 默认 false：不覆盖已有值
   /** 在网页上点“保存”时询问是否把页面内容存回档案 */
   writebackPrompt: boolean;
   /** 侧边栏跟随网页滚动到对应区块 */
@@ -18,11 +19,16 @@ export interface Settings {
   aiEnumPick: boolean;
 }
 
-export const DEFAULT_SETTINGS: Settings = { allowOverwrite: false, writebackPrompt: true, followPage: true, aiEnumPick: false };
+export const DEFAULT_SETTINGS: Settings = { writebackPrompt: true, followPage: true, aiEnumPick: false };
 
 export async function loadProfile(): Promise<Profile | null> {
   const r = await chrome.storage.local.get(PROFILE_KEY);
   return (r[PROFILE_KEY] as Profile | undefined) ?? null;
+}
+
+export async function saveFieldMapping(profile: Profile, adapters: CustomAdapterDef[]): Promise<void> {
+  if (validateProfile(profile).length) throw new Error('保存前请在档案管理中修正格式问题');
+  await chrome.storage.local.set({ [PROFILE_KEY]: profile, [CUSTOM_KEY]: adapters });
 }
 
 export async function saveProfile(p: Profile): Promise<void> {
@@ -47,6 +53,7 @@ export async function saveSettings(s: Settings): Promise<void> {
 
 /** 删除全部本地数据（档案、设置、会话）。 */
 export async function clearAll(): Promise<void> {
+  await Promise.all([attachment('resume', null), attachment('portrait', null)]);
   await chrome.storage.local.clear();
   await chrome.storage.session?.clear().catch(() => undefined);
 }

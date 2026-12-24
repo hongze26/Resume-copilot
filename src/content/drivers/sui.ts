@@ -42,7 +42,7 @@ async function openDialog(el: Element, find: (doc: Document) => Element | null):
   const doc = el.ownerDocument;
   const input = inputOf(el) as HTMLInputElement | null;
   const target = input ?? el;
-  if (input?.disabled) return null;
+  if (input?.disabled || find(doc)) return null;
   if (input) focusEl(input);
   let d = await waitFor(() => find(doc), 600, '弹窗打开').catch(() => null);
   if (!d) {
@@ -130,12 +130,13 @@ export async function fillSRegion(el: Element, value: Extract<FillValue, { t: 'c
     if (r !== 'done') errors.push(r);
     if (!multi) break;
   }
-  if (multi && visibleOverlay(el.ownerDocument) === dlg) {
+  if (multi && !errors.length && paths.length <= max && visibleOverlay(el.ownerDocument) === dlg) {
     const ok = Array.from(dlg.querySelectorAll('.s-cascader__footer-button, .s-dialog__footer button')).find((b) => /确\s*定/.test(text(b)) && !(b as HTMLButtonElement).disabled);
     if (ok) safeClick(ok);
     await settle(300);
   }
   if (visibleOverlay(el.ownerDocument) === dlg) await closeSDialog(dlg);
+  if (paths.length > max) return fail('manual', '期望城市超过网站上限，请自己选择');
   if (errors.length) return fail('no-option', errors.join('；'));
   const shown = regionShown(el);
   const wantCities = paths.map((p) => regionKey(['北京', '上海', '天津', '重庆'].includes(regionKey(p[0])) ? p[0] : p[1] ?? p[0]));
