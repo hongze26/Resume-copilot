@@ -146,7 +146,12 @@ if (!w[FLAG]) {
         for (const key of req.keys) {
           const el = relocate(currentSite, key);
           const field = registry.get(key);
-          if (el && field && !el.matches('input[type=password],input[type=hidden],input[type=file]')) values[key] = snapshot(el, field.kind);
+          if (req.presence) {
+            if (!el || !field) continue;
+            const file = el.matches('input[type=file]') ? el as HTMLInputElement : undefined;
+            const now = file ? file.files?.length : snapshot(el, field.kind).trim();
+            values[key] = now && now !== 'false' ? '1' : '';
+          } else if (el && field && !el.matches('input[type=password],input[type=hidden],input[type=file]')) values[key] = snapshot(el, field.kind);
         }
         return { ok: true, type: req.type, values };
       }
@@ -192,6 +197,7 @@ if (!w[FLAG]) {
         if (!el) return { ok: true, type: 'rc/locate', found: false };
         el.scrollIntoView({ behavior: 'smooth', block: 'center' });
         flash(el);
+        if (req.focus && el.matches('input:not([type]), input[type=text], input[type=email], input[type=tel], input[type=number], textarea') && !(el as HTMLInputElement).readOnly) (el as HTMLElement).focus({ preventScroll: true });
         return { ok: true, type: 'rc/locate', found: true };
       }
       case 'rc/diagnose': {

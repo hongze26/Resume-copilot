@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>夹具：单页网申（多条经历、自定义问题、延迟改值）</title>
+    <!-- 自行编写：整页包在一个 form 里；标题栏“添加”展开新的一份，表单末尾“添 加”算保存。
+         ?revert=1 姓名写入后过一会儿被清空一次；?revert=2 每次都被清空；?max=2 实习最多两份；?other=1 实习第一份已写着别的单位。 -->
+    <style>
+      body { font: 14px/1.6 system-ui, "Microsoft YaHei", sans-serif; max-width: 760px; margin: 20px auto; }
+      .fm-head { display: flex; justify-content: space-between; border-bottom: 1px solid #ddd; }
+      .row { margin: 8px 0; }
+      .row label { display: inline-block; width: 130px; }
+    </style>
+  </head>
+  <body>
+    <form id="f">
+      <div class="block"><div class="fm-head"><h2>基本信息</h2></div>
+        <div class="row"><label for="name">姓名</label><input id="name" /></div>
+        <div class="row"><label for="mail">常用邮箱</label><input id="mail" /></div>
+        <div class="row"><label for="city">意向工作地点</label><select id="city"><option value="">请选择</option><option>上海</option><option>北京</option></select></div>
+        <div class="row"><label for="pay">期望月薪</label><select id="pay"><option value="">请选择</option><option>5k-8k</option><option>8k-12k</option><option>12k-20k</option></select></div>
+      </div>
+      <div class="block" id="work"><div class="fm-head"><h2>实习经历</h2><button type="button" id="work-add">添加</button></div><div class="forms"></div></div>
+      <div class="block"><div class="fm-head"><h2>校园经历</h2></div>
+        <div class="row"><label for="org">组织名称</label><input id="org" /></div>
+        <div class="row"><label for="post">担任职务</label><input id="post" /></div>
+      </div>
+      <div class="block"><div class="fm-head"><h2>其他信息</h2></div>
+        <div class="row"><label for="shoe">鞋码</label><input id="shoe" /></div>
+        <div class="row"><label for="source">招聘信息来源</label><input id="source" required /></div>
+        <div class="row"><label for="reason">应聘理由</label><textarea id="reason"></textarea></div>
+      </div>
+      <button type="button" id="save">添 加</button><button type="submit">提 交</button>
+    </form>
+    <script>
+      const q = new URLSearchParams(location.search);
+      const fx = (window.__fixture = { saveClicks: 0, submitEvents: 0, reverts: 0 });
+      const forms = document.querySelector('#work .forms');
+      const add = () => {
+        const i = forms.children.length;
+        if (i >= Number(q.get('max') || 9)) return;
+        const d = document.createElement('div');
+        d.className = 'form-item';
+        d.innerHTML = ['公司名称', '实习岗位', '主要工作内容'].map((t, n) => `<div class="row"><label for="w${i}${n}">${t}</label><input id="w${i}${n}"></div>`).join('');
+        forms.append(d);
+      };
+      add();
+      if (q.get('other')) document.getElementById('w00').value = '另一家单位';
+      document.getElementById('work-add').onclick = () => setTimeout(add, 60);
+      document.getElementById('save').onclick = () => fx.saveClicks++;
+      document.getElementById('f').onsubmit = (e) => { e.preventDefault(); fx.submitEvents++; };
+      const name = document.getElementById('name');
+      name.addEventListener('change', () => {
+        if (!name.value || fx.reverts >= (q.get('revert') === '2' ? 99 : Number(q.get('revert') || 0))) return;
+        fx.reverts++;
+        setTimeout(() => { name.value = ''; }, 120);
+      });
+    </script>
+  </body>
+</html>

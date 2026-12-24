@@ -23,6 +23,9 @@ export function recordTitle(col: RecordCollection, r: Record<string, unknown>): 
       return `${EDU_ZH[String(r.level)] ?? r.level} · ${r.school ?? ''}`;
     case 'work':
       return `${r.company ?? ''} · ${r.title ?? ''}`;
+    case 'studentLeadership':
+    case 'socialPractice':
+      return `${r.organization ?? ''} · ${r.role ?? ''}`;
     case 'languages':
       return `${LANG_ZH[String(r.certificate)] ?? r.certificate ?? ''}${r.score ? ` · ${r.score}` : ''}`;
     case 'certificates':

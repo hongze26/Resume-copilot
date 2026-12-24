@@ -7,7 +7,7 @@ import type { DateParts } from '../../core/normalize/date';
 import { ranked } from '../../core/normalize/similar';
 import { norm } from '../../core/normalize/text';
 import type { FillValue, ProbeResult } from '../../core/plan/types';
-import { blurEl, fireKey, focusEl, isVisible, safeClick, setNativeValue, settle, sleep, text } from '../dom';
+import { blurEl, fireKey, focusEl, isVisible, safeClick, setNativeValue, settleUntil, sleep, text, until } from '../dom';
 import { genericMeta, shownText, snapshotGeneric, type GenericMeta } from '../generic-kit';
 import { fail, OK, type DriverResult } from './common';
 
@@ -143,15 +143,23 @@ async function openPopup(root: Element, meta: SelMeta): Promise<{ watch: PopupWa
   }
   const start = Date.now();
   while (Date.now() - start < OPEN_TIMEOUT) {
-    await sleep(60);
+    await sleep(20);
     const popup = watch.find();
     if (popup) return { watch, popup };
   }
   return { watch, popup: null };
 }
 
-/** 等选项列表不再变化；返回当前弹层里的选项。 */
-async function settledOptions(watch: PopupWatch, meta: SelMeta, timeout: number, ready?: (options: Element[]) => boolean): Promise<Element[]> {
+function optionTexts(watch: PopupWatch, meta: SelMeta): string {
+  const popup = watch.find();
+  return popup ? optionEls(popup, meta).map(text).join('|') : '';
+}
+
+/**
+ * 等选项列表不再变化；返回当前弹层里的选项。
+ * quick：本地下拉已经出现唯一相等的选项时，稳定 50ms 就够，不用等满 250ms。
+ */
+async function settledOptions(watch: PopupWatch, meta: SelMeta, timeout: number, ready?: (options: Element[]) => boolean, quick?: (options: Element[]) => boolean, before?: string): Promise<Element[]> {
   const deadline = Date.now() + timeout;
   let last = '\u0000';
   let since = Date.now();
@@ -163,8 +171,10 @@ async function settledOptions(watch: PopupWatch, meta: SelMeta, timeout: number,
     if (sig !== last) {
       last = sig;
       since = Date.now();
-    } else if (Date.now() - since >= 250 && (!ready || ready(opts))) return opts;
-    await sleep(80);
+    } else if (Date.now() - since >= (quick?.(opts) ? 50 : 250) && (!ready || ready(opts))) return opts;
+    // 搜索结果已经换过一批、停了 1 秒仍没有要找的：不再等满超时，把候选交给本人挑
+    else if (before !== undefined && sig && sig !== before && Date.now() - since >= 1000) return opts;
+    await sleep(25);
   }
   return ready && Date.now() - since < 250 ? [] : opts;
 }
@@ -177,13 +187,12 @@ async function closePopup(root: Element, watch: PopupWatch | undefined): Promise
   const body = root.ownerDocument.body;
   safeClick(body);
   blurEl(trg);
-  await sleep(120);
-  if (!open()) return;
+  if (await until(() => !open(), 120)) return;
   // 还开着再按 Esc；控件在弹窗里时不按（Esc 会把整个弹窗关掉，里面没保存的内容就没了）
   if (!root.closest(DIALOG_SEL)) {
     fireKey(trg, 'Escape');
     fireKey(trg, 'Escape', 'keyup');
-    await sleep(120);
+    await until(() => !open(), 120);
   }
 }
 
@@ -199,11 +208,11 @@ async function choose(root: Element, meta: SelMeta, option: Element, watch: Popu
   for (let c = target.firstElementChild; c && isVisible(c) && text(c) === label; c = target.firstElementChild) target = c;
   target.scrollIntoView?.({ block: 'nearest' });
   safeClick(target);
-  await settle(120);
-  await closePopup(root, watch);
-  const shown = norm(shownText(root, meta.popup));
   const want = norm(label);
-  if (shown && shown === want) return OK;
+  const matches = () => !!want && norm(shownText(root, meta.popup)) === want;
+  await settleUntil(matches, 200);
+  await closePopup(root, watch);
+  if (matches()) return OK;
   return fail('verify-failed', '点了选项，但网页上没显示出来');
 }
 
@@ -236,7 +245,7 @@ async function fillSelect(root: Element, meta: SelMeta, want: string[], o: Selec
       await closePopup(root, watch);
       return fail('timeout', '点了这一栏，但没有弹出选项');
     }
-    let opts = popup && !o.remote ? await settledOptions(watch, meta, 900) : [];
+    let opts = popup && !o.remote ? await settledOptions(watch, meta, 900, undefined, (list) => hits(list).length === 1) : [];
     if (o.rankPercent !== undefined) {
       const buckets = opts.map((el) => Number(norm(text(el)).match(/^前(\d+(?:\.\d+)?)%$/)?.[1]))
         .filter((n) => n >= o.rankPercent!).sort((a, b) => a - b);
@@ -244,10 +253,11 @@ async function fillSelect(root: Element, meta: SelMeta, want: string[], o: Selec
     }
     let hit = hits(opts);
     if (hit.length === 0 && typable && o.search) {
+      const before = opts.length ? opts.map(text).join('|') : optionTexts(watch, meta);
       if (trg.ownerDocument.activeElement !== trg || !trg.ownerDocument.hasFocus()) focusEl(trg);
       setNativeValue(trg, o.search);
       trg.dispatchEvent(new KeyboardEvent('keyup', { key: o.search.slice(-1), bubbles: true }));
-      opts = await settledOptions(watch, meta, o.remote ? REMOTE_TIMEOUT : SEARCH_TIMEOUT, (list) => hits(list).length > 0);
+      opts = await settledOptions(watch, meta, o.remote ? REMOTE_TIMEOUT : SEARCH_TIMEOUT, (list) => hits(list).length > 0, undefined, before);
       hit = hits(opts);
     }
     if (hit.length === 1) return await choose(root, meta, hit[0], watch);
@@ -288,7 +298,7 @@ async function setPresent(meta: Extract<GenericMeta, { type: 'ym' }>, checked: b
   const cb = meta.present;
   if (!cb) return checked ? fail('manual', '这一栏没有“至今”可选，请自己选') : OK;
   if (cb.checked !== checked) safeClick(cb);
-  await settle(120);
+  await settleUntil(() => cb.checked === checked);
   return cb.checked === checked ? OK : fail('verify-failed', '“至今”没有勾上');
 }
 

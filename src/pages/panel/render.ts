@@ -1,7 +1,8 @@
 // 侧边栏界面：站点信息、档案状态、区块与计划、结果、适配器栏、设置。每次 render() 整体重绘。
 import { uploadChoices } from './attachments';
 import { saveProgress } from './session';
-import { problemTools } from './field-actions';
+import { pendingBar } from './pending';
+import { problemTools, rememberBar } from './field-actions';
 import { ADAPTERS } from '../../adapters/registry';
 import type { CustomAdapterDef } from '../../adapters/custom';
 import { deleteAdapter, editFieldMapping, openReview, renameAdapter, startGenerate } from './custom-ui';
@@ -21,7 +22,7 @@ import { startAiPick } from './ai-pick-ui';
 import { app, withAnchor } from './scroll';
 import { send, ensureContent } from './bridge';
 import { sectionCollection, orderedRecords, recordTitle, recordStatus, boundRecord } from './records';
-import { pagePlans, executePage, execItemsFrom, doScan, planFor, probeAndMerge, executePlan, fillAdditional, undoPlan, retryWithCandidate, openForm, applyPicks } from './flow';
+import { pagePlans, executePage, execItemsFrom, doScan, planFor, probeAndMerge, executePlan, fillAdditional, undoPlan, retryWithCandidate, openForm, addForms, quickFill, canQuickFill, applyPicks } from './flow';
 import { restoreOptions, schoolOption } from './option-memory';
 import { requestTabAccess, resumePendingActivation } from './tabs';
 
@@ -283,7 +284,21 @@ export function renderResults(fp: FormPlan): HTMLElement {
   const results = h('div', { class: 'results' });
   const problems = res.filter((r) => r.status !== 'ok');
   if (problems.length) results.append(h('ul', { class: 'result-list' }, ...problems.map(resultItem)));
-  const oks = res.filter((r) => r.status === 'ok');
+  const done = res.filter((r) => r.status === 'ok');
+  // “中”的项是按接近的值填的：直接列出来核对，不用先去预览里找
+  const check = done.filter((r) => fp.items.find((it) => it.fieldKey === r.fieldKey)?.level === 'medium');
+  if (check.length) {
+    results.append(h('div', { class: 'small check-title' }, `已填，请到网页上核对这 ${check.length} 项：`),
+      h('ul', { class: 'result-list check-list' }, ...check.map((r) => {
+        const it = fp.items.find((x) => x.fieldKey === r.fieldKey)!;
+        const v = fp.choices.get(r.fieldKey)?.value;
+        const li = h('li', { class: 'result result-ok' }, h('span', {}, `${r.label}：${v ? shortText(valueDisplay(v, it.display), 40) : ''}${r.detail ? `（${r.detail}）` : ''}`));
+        const tools = fieldTools(it, { copy: false, locate: true });
+        if (tools) li.append(tools);
+        return li;
+      })));
+  }
+  const oks = done.filter((r) => !check.includes(r));
   if (oks.length) results.append(foldGroup(fp, 'ok-results', `已填写的 ${oks.length} 项`, h('ul', { class: 'result-list' }, ...oks.map(resultItem))));
   wrap.append(results);
   const col = sectionCollection(fp.sectionKey);
@@ -394,6 +409,23 @@ export function safeHost(): string {
   }
 }
 
+/** 同页多条经历：一次补齐缺的几份。 */
+function addFormButtons(sectionKey: string, missing: number): HTMLElement {
+  const quick = canQuickFill();
+  return h('div', { class: 'scan-row' },
+    quick ? h('button', { class: 'btn btn-primary', 'data-testid': 'inline-add-fill', disabled: working(), onclick: () => void addForms(sectionKey, missing, true) }, `补 ${missing} 份表单并填写`) : null,
+    h('button', { class: 'btn', 'data-testid': 'inline-add', disabled: working(), onclick: () => void addForms(sectionKey, missing) }, `只补 ${missing} 份表单${quick ? '，先看预览' : ''}`));
+}
+
+/** 打开一条记录的表单：直接填好，或先看预览。 */
+function openButtons(sectionKey: string, n: number, title: string): HTMLElement[] {
+  const quick = canQuickFill();
+  return [
+    ...(quick ? [h('button', { class: 'btn btn-primary', 'data-testid': 'open-fill', disabled: working(), onclick: () => void openForm(sectionKey, true) }, `添加并填写第 ${n} 条：${title}`)] : []),
+    h('button', { class: quick ? 'btn' : 'btn btn-primary', disabled: working(), onclick: () => void openForm(sectionKey) }, `添加并准备第 ${n} 条${quick ? '（先看预览）' : `：${title}`}`),
+  ];
+}
+
 export function renderSection(sec: SectionInfoMsg): HTMLElement | null {
   const rule = state.adapter?.sections.find((s) => s.key === sec.key);
   if (!rule) return null;
@@ -465,13 +497,15 @@ export function renderSection(sec: SectionInfoMsg): HTMLElement | null {
     if (inline) {
       card.append(h('p', { class: 'small muted' }, '这个网站的多条经历排在同一页：网页上第 N 份表单对应档案第 N 条。'));
       if (recs.length > plans.length && sec.hasAdd) {
-        card.append(h('button', { class: 'btn', 'data-testid': 'inline-add', disabled: working(), onclick: () => void openForm(sec.key) }, `在网页上点“添加”并重新扫描（还差 ${recs.length - plans.length} 条）`));
+        card.append(addFormButtons(sec.key, recs.length - plans.length));
       }
     } else if (generic) {
       if (plans.length > 0) {
         if (recs.length > 1) card.append(h('p', { class: 'small muted' }, '点上面的某一条，可改用那一条填写当前展开的表单。'));
+        // 网页上先只有一份、点“添加”再多一份的页面：不是弹窗、也没有已保存的记录时，可以一次补齐
+        if (sec.hasAdd && sec.openForms === 0 && recs.length > plans.length && recs.every((r) => recordStatus(sec.key, col, r) === 'pending')) card.append(addFormButtons(sec.key, recs.length - plans.length));
       } else if (active && sec.hasAdd) {
-        card.append(h('button', { class: 'btn btn-primary', disabled: working(), onclick: () => void openForm(sec.key) }, `添加并准备第 ${recs.indexOf(active) + 1} 条：${recordTitle(col, active)}`));
+        card.append(...openButtons(sec.key, recs.indexOf(active) + 1, recordTitle(col, active)));
       } else if (!active && recs.length > 0) {
         card.append(h('div', { class: 'banner banner-ok' }, '档案中的记录在页面上都已能找到。如需修改某一条，请在页面上点它的“编辑”，再点“重新扫描本页”。'));
       } else if (recs.length > 0) {
@@ -481,9 +515,8 @@ export function renderSection(sec: SectionInfoMsg): HTMLElement | null {
       if (sec.openForms > 0 && !sec.openFormEmpty) {
         card.append(h('div', { class: 'banner banner-warn' }, '这个区块里有一份未保存的表单。请先在页面上保存或取消，再继续。'));
       } else if (active && state.adapter?.allowExecute) {
-        card.append(
-          h('button', { class: 'btn btn-primary', disabled: working(), onclick: () => void openForm(sec.key) }, sec.openForms > 0 ? `扫描并准备：${recordTitle(col, active)}` : `添加并准备第 ${recs.indexOf(active) + 1} 条：${recordTitle(col, active)}`),
-        );
+        if (sec.openForms > 0) card.append(h('button', { class: 'btn btn-primary', disabled: working(), onclick: () => void openForm(sec.key) }, `扫描并准备：${recordTitle(col, active)}`));
+        else card.append(...openButtons(sec.key, recs.indexOf(active) + 1, recordTitle(col, active)));
       } else if (!active && recs.length > 0) {
         card.append(h('div', { class: 'banner banner-ok' }, '档案中的记录都已在页面中。'));
       }
@@ -694,6 +727,7 @@ export function renderInto(): void {
       'div',
       { class: 'scan-row' },
       h('button', { class: 'btn btn-primary', id: 'scan', disabled: working() || unsupportedPage, onclick: () => void doScan() }, state.busy ? '处理中…' : state.scanned ? '重新扫描本页' : '扫描本页'),
+      h('button', { class: 'btn', id: 'quick-fill', disabled: working() || unsupportedPage || !canQuickFill(), title: canQuickFill() ? '扫描后直接填写默认勾选的栏目。不覆盖已有内容，不点保存，可以撤销' : '先在档案管理里核对档案', onclick: () => void quickFill() }, '扫描并填写'),
       unsupportedPage ? h('span', { class: 'small muted' }, '请先切换到招聘网站的申请页面') : null,
     ),
   );
@@ -720,9 +754,15 @@ export function renderInto(): void {
     const shown = state.sections.map(renderSection).filter((x): x is HTMLElement => !!x);
     if (shown.length === 0 && !generic) app.append(h('div', { class: 'banner banner-warn' }, '没有识别到简历区块。请确认打开的是“申请简历”页面。'));
     app.append(...shown);
-    if (pagePlans().length) {
+    const remember = rememberBar();
+    if (remember) app.append(remember);
+    const pending = pendingBar();
+    // 填过之后只剩没得选的区块时，不再留一个点不了的“整页填写”
+    const showPage = pagePlans().some((p) => execItemsFrom(p, p.items).length) || (pagePlans().length > 0 && ![...state.plans.values()].some((p) => p.state === 'done'));
+    if (showPage || pending) {
       app.append(h('div', { class: 'page-submit' },
-        h('button', { id: 'fill-page', class: 'btn btn-primary', onclick: () => void executePage() })));
+        pending,
+        showPage ? h('button', { id: 'fill-page', class: 'btn btn-primary', onclick: () => void executePage() }) : null));
       updatePageButton();
     }
   }

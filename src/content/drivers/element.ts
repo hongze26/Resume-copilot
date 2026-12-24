@@ -13,7 +13,7 @@ import { extractDate, sameDate, type DateParts } from '../../core/normalize/date
 import { regionKey } from '../../core/normalize/region';
 import { norm } from '../../core/normalize/text';
 import type { FillValue, ProbeResult } from '../../core/plan/types';
-import { blurEl, fireKey, fireMouse, focusEl, isLeaving, isVisible, safeClick, setNativeValue, settle, sleep, text, waitFor, waitStable } from '../dom';
+import { blurEl, fireKey, fireMouse, focusEl, isLeaving, isVisible, safeClick, nextFrame, setNativeValue, settle, settleUntil, sleep, text, until, waitFor, waitStable } from '../dom';
 import { fail, fillCheckbox, fillNativeRadio, fillNativeSelect, fillText, inputOf, OK, snapshotNative, type DriverResult } from './common';
 
 /** Element 控件根元素（扫描阶段登记的元素）。 */
@@ -48,10 +48,10 @@ export async function closeElementOverlays(doc: Document = document): Promise<vo
     if (!active.closest('.el-dialog, [role=dialog]')) fireKey(active, 'Escape');
     fireMouse(doc.body, 'mousedown');
     fireMouse(doc.body, 'mouseup');
-    await sleep(120);
+    await until(() => shown(doc, OVERLAY_SEL).length === 0, 120);
   }
   const start = Date.now();
-  while (Date.now() - start < 600 && Array.from(doc.querySelectorAll(OVERLAY_SEL)).some((d) => isVisible(d))) await sleep(40);
+  while (Date.now() - start < 600 && Array.from(doc.querySelectorAll(OVERLAY_SEL)).some((d) => isVisible(d))) await nextFrame();
 }
 
 // ---------------- 下拉 Select ----------------
@@ -124,7 +124,6 @@ async function fillSelect(el: Element, v: Extract<FillValue, { t: 'option' }> | 
     return (e as Error).message === 'locked' ? fail('locked') : fail('timeout', '下拉框没有展开');
   }
   try {
-    await waitStable(() => optionItems(dd).map(text), 150, 2000).catch(() => undefined);
     const accept = [v.text, ...(v.accept ?? [])].map(norm);
     const matchFn = (o: string) => {
       const on = norm(o);
@@ -134,6 +133,7 @@ async function fillSelect(el: Element, v: Extract<FillValue, { t: 'option' }> | 
       }
       return accept.includes(on);
     };
+    await waitStable(() => optionItems(dd).map(text), 150, 2000, () => optionItems(dd).filter((o) => matchFn(text(o))).length === 1).catch(() => undefined);
     let items = optionItems(dd);
     let hits = items.filter((o) => matchFn(text(o)));
     if (hits.length === 0 && v.search) {
@@ -149,14 +149,14 @@ async function fillSelect(el: Element, v: Extract<FillValue, { t: 'option' }> | 
     }
     const want = text(hits[0]);
     safeClick(hits[0]);
-    await settle(200);
+    const matches = () => norm(selectedText(el)) === norm(want);
+    await settleUntil(matches, 200);
     if (selectDropdown(el)) await closeSelectEl(el);
     else {
       const input = selectInput(el);
       if (input) blurEl(input);
     }
-    await settle(100);
-    return norm(selectedText(el)) === norm(want) ? OK : fail('verify-failed', '选择后显示与目标不一致');
+    return (await settleUntil(matches)) ? OK : fail('verify-failed', '选择后显示与目标不一致');
   } catch (e) {
     await closeSelectEl(el);
     throw e;
@@ -274,15 +274,15 @@ async function typeInto(input: HTMLInputElement, value: string): Promise<void> {
   await sleep(60);
   setNativeValue(input, value);
   input.dispatchEvent(new Event('change', { bubbles: true }));
-  await sleep(120);
+  await sleep(40);
 }
 
-async function finishTyping(input: HTMLInputElement): Promise<void> {
+async function finishTyping(input: HTMLInputElement, matches: () => boolean): Promise<boolean> {
   fireKey(input, 'Escape');
-  await sleep(120);
+  await until(() => !pickerPanel(input.ownerDocument), 120);
   if (pickerPanel(input.ownerDocument)) await closeElementOverlays(input.ownerDocument);
   blurEl(input);
-  await settle(120);
+  return settleUntil(matches, 120);
 }
 
 function matchesShown(value: string, target: DateParts, precision: 'year' | 'month' | 'day' | undefined): boolean {
@@ -318,7 +318,8 @@ async function pickYear(panel: Element, y: number): Promise<boolean> {
     if (hit) {
       if (cellDisabled(hit)) return false;
       clickCell(hit);
-      await sleep(150);
+      await nextFrame();
+      await nextFrame();
       return true;
     }
     const btn = panel.querySelector(y < Math.min(...years) ? '.el-date-picker__prev-btn.el-icon-d-arrow-left, .el-icon-d-arrow-left' : '.el-date-picker__next-btn.el-icon-d-arrow-right, .el-icon-d-arrow-right');
@@ -334,7 +335,8 @@ async function pickMonth(panel: Element, m: number): Promise<boolean> {
   const cells = monthCells(panel);
   if (cells.length !== 12 || cellDisabled(cells[m - 1])) return false;
   clickCell(cells[m - 1]);
-  await sleep(150);
+  await nextFrame();
+  await nextFrame();
   return true;
 }
 
@@ -346,7 +348,6 @@ async function pickDay(panel: Element, d: number): Promise<boolean> {
   );
   if (!cell) return false;
   clickCell(cell);
-  await sleep(150);
   return true;
 }
 
@@ -359,7 +360,7 @@ async function pickDateOnPanel(el: Element, input: HTMLInputElement, target: Dat
     (await pickYear(panel, target.y)) &&
     (p === 'year' || (await pickMonth(panel, target.m!))) &&
     (p !== 'day' || (await pickDay(panel, target.d!)));
-  await settle(150);
+  if (ok) await settleUntil(() => matchesShown(input.value, target, p));
   if (pickerPanel(el.ownerDocument)) await closeElementOverlays(el.ownerDocument);
   if (!ok) return fail('verify-failed', '没能在日期面板上选中目标日期（可能不在可选范围内）');
   return matchesShown(input.value, target, p) ? OK : fail('verify-failed', `日期没有被网站接受（页面显示“${input.value || '空'}”）`);
@@ -427,8 +428,7 @@ async function fillDate(el: Element, target: DateParts | 'present'): Promise<Dri
   await closeElementOverlays(el.ownerDocument);
   for (const s of tries) {
     await typeInto(input, s);
-    await finishTyping(input);
-    if (matchesShown(input.value, target, precision)) return OK;
+    if (await finishTyping(input, () => matchesShown(input.value, target, precision))) return OK;
   }
   return fail('verify-failed', `日期没有被网站接受（页面显示“${input.value || '空'}”）`);
 }
@@ -447,8 +447,7 @@ async function fillDateRange(el: Element, start: DateParts, end: DateParts | 'pr
     for (let k = 0; k < Math.min(s.length, e.length); k++) {
       await typeInto(inputs[0], s[k]);
       await typeInto(inputs[1], e[k]);
-      await finishTyping(inputs[1]);
-      if (matchesShown(inputs[0].value, start, precision) && matchesShown(inputs[1].value, end, precision)) return OK;
+      if (await finishTyping(inputs[1], () => matchesShown(inputs[0].value, start, precision) && matchesShown(inputs[1].value, end, precision))) return OK;
     }
     return fail('verify-failed', '起止日期没有被网站接受');
   }
@@ -459,9 +458,11 @@ async function fillDateRange(el: Element, start: DateParts, end: DateParts | 'pr
   if (input.readOnly) return fail('not-supported', '这个日期框不允许键入，请在页面上手动选择');
   for (let k = 0; k < Math.min(s.length, e.length); k++) {
     await typeInto(input, `${s[k]} - ${e[k]}`);
-    await finishTyping(input);
-    const [a, b] = input.value.split(/\s+[-~至]\s+/);
-    if (a && b && matchesShown(a, start, precision) && matchesShown(b, end, precision)) return OK;
+    const matches = () => {
+      const [a, b] = input.value.split(/\s+[-~至]\s+/);
+      return !!a && !!b && matchesShown(a, start, precision) && matchesShown(b, end, precision);
+    };
+    if (await finishTyping(input, matches)) return OK;
   }
   return fail('verify-failed', '起止日期没有被网站接受');
 }
@@ -518,8 +519,7 @@ async function fillRadioGroup(el: Element, target: string, accept?: string[]): P
   const o = hits[0];
   if (o.classList.contains('is-disabled')) return fail('locked');
   safeClick(o.querySelector('input') ?? o);
-  await settle();
-  return o.classList.contains('is-checked') ? OK : fail('verify-failed');
+  return (await settleUntil(() => o.classList.contains('is-checked'))) ? OK : fail('verify-failed');
 }
 
 // ---------------- 入口 ----------------
@@ -589,8 +589,7 @@ export async function clearElement(el: Element, kind: string): Promise<boolean> 
     const input = inputOf(el) as HTMLInputElement | null;
     if (!input || input.readOnly) return false;
     await typeInto(input, '');
-    await finishTyping(input);
-    return input.value === '';
+    return finishTyping(input, () => input.value === '');
   }
   return false;
 }

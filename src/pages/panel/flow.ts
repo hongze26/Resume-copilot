@@ -12,6 +12,7 @@ import { sectionCollection, boundRecord, orderedRecords } from './records';
 import type { PickRequest } from '../../core/ai-pick';
 import { restoreOptions, schoolOption } from './option-memory';
 import { render } from './render';
+import { refreshPending } from './pending';
 
 // ---------------- 扫描与计划 ----------------
 
@@ -101,6 +102,7 @@ export async function doScan(sectionKey?: string): Promise<void> {
   state.busy = true;
   state.error = '';
   state.pageNote = '';
+  state.pending = undefined;
   render();
   try {
     await ensureContent();
@@ -174,7 +176,24 @@ export async function runExec(fp: FormPlan, items: ExecItem[]): Promise<ExecResu
 
 export async function executePlan(fp: FormPlan): Promise<void> {
   if (working()) return;
+  const revision = state.pageRevision;
   await executeOne(fp);
+  if (revision !== state.pageRevision) return;
+  await refreshPending().catch(() => undefined);
+  render();
+}
+
+/** 重新扫描后控件换了新的键：计划、选择、结果一起换，之后的“定位”“改选”“下一个待填”才找得到。 */
+function rekey(fp: FormPlan, from: string, to: string): void {
+  if (from === to) return;
+  const item = fp.items.find((x) => x.fieldKey === from);
+  if (item) item.fieldKey = to;
+  const choice = fp.choices.get(from);
+  if (choice) {
+    fp.choices.delete(from);
+    fp.choices.set(to, choice);
+  }
+  for (const r of fp.results ?? []) if (r.fieldKey === from) r.fieldKey = to;
 }
 
 export function pagePlans(): FormPlan[] {
@@ -184,10 +203,10 @@ export function pagePlans(): FormPlan[] {
   return plans.filter((fp) => fp.state === 'preview');
 }
 
-export async function executePage() {
+export async function executePage(plans = pagePlans()) {
   if (working()) return;
   const revision = state.pageRevision;
-  const todo = pagePlans().filter((p) => execItemsFrom(p, p.items).length);
+  const todo = plans.filter((p) => execItemsFrom(p, p.items).length);
   state.busy = true;
   try {
     for (const fp of todo) {
@@ -195,10 +214,47 @@ export async function executePage() {
       await executeOne(fp);
       if (fp.stopped || fp.results?.some((r) => r.reason === 'aborted')) break;
     }
+    // 填完接着提示还空着哪些；问不到就不提示，不影响结果
+    if (revision === state.pageRevision) await refreshPending().catch(() => undefined);
   } finally {
     state.busy = false;
     render();
   }
+}
+
+/** 能不能跳过预览直接填：档案必须本人核对过。 */
+export const canQuickFill = () => !!state.profile?.meta.reviewedAt && !!state.adapter?.allowExecute;
+
+/** 直接填写默认勾选的项（与预览里不改动直接点“填写”完全相同：不覆盖、不保存、可撤销）。 */
+async function fillDefaults(plans: FormPlan[]): Promise<void> {
+  const ready = plans.filter((p) => p.state === 'preview' && execItemsFrom(p, p.items).length);
+  // 经历表单里已经写着和档案这一条不同的内容：多半是另一段经历，接着填会把两段混在一起，留给本人看预览
+  const mixed = ready.filter((p) => p.record && p.items.some((it) => it.conflict));
+  const todo = ready.filter((p) => !mixed.includes(p));
+  if (mixed.length) {
+    const titles = [...new Set(mixed.map((p) => state.sections.find((s) => s.key === p.sectionKey)?.title ?? p.sectionKey))].join('、');
+    toast(`“${titles}”里已有和档案不同的内容，没有自动填，请看预览后再决定`, 'warn', 8000);
+    if (!todo.length) return;
+  }
+  // 内置适配器先填学历再重新扫描，会让其他表单的计划作废：同时展开了几份时让本人选
+  if (!isGenericFlow() && todo.length > 1) {
+    toast('页面上同时展开了几份表单，请逐份核对后填写', 'warn', 5000);
+    return;
+  }
+  if (!todo.length) {
+    toast('没有可以自动填的栏目', 'warn');
+    return;
+  }
+  await executePage(todo);
+}
+
+/** 扫描并填写：一次点击走完扫描和填写，填完再核对。 */
+export async function quickFill(): Promise<void> {
+  if (working() || !canQuickFill()) return;
+  const owner = state;
+  await doScan();
+  if (owner !== state || state.error || !state.scanned) return;
+  await fillDefaults([...state.plans.values()]);
 }
 
 async function executeOne(fp: FormPlan): Promise<void> {
@@ -257,8 +313,7 @@ async function executeOne(fp: FormPlan): Promise<void> {
             fp.results.push({ fieldKey: it.fieldKey, label: it.label, status: 'skipped', reason: it.skipReason ?? 'low-confidence' });
             continue;
           }
-          const old = fp.items.find((x) => x.fieldKey === prev.fieldKey);
-          if (old) old.fieldKey = it.fieldKey;
+          rekey(fp, prev.fieldKey, it.fieldKey);
           restItems.push({ ...prev, fieldKey: it.fieldKey });
         } else if (!oldPaths.has(it.path) && it.level === 'high' && it.value && !it.longtext && !it.conflict) {
           fp.additional.push(it);
@@ -267,6 +322,15 @@ async function executeOne(fp: FormPlan): Promise<void> {
       for (const prev of confirmedByPath.values()) {
         fp.results.push({ fieldKey: prev.fieldKey, label: prev.label, status: 'skipped', reason: 'unrecognized' });
       }
+      // 没参与填写的项（跳过的、已填好的学历等）按字段名换键；同名不止一个的不猜
+      const current = new Set(merged.map((f) => f.key));
+      const lost = new Set([...confirmedByPath.values()].map((c) => c.fieldKey));
+      for (const it of [...fp.items]) {
+        if (current.has(it.fieldKey) || lost.has(it.fieldKey)) continue;
+        const same = merged.filter((f) => f.label === it.label && f.kind === it.kind);
+        if (same.length === 1 && !fp.items.some((x) => x.fieldKey === same[0].key)) rekey(fp, it.fieldKey, same[0].key);
+      }
+      state.fields = merged;
       // 其他区块的计划因重新扫描而失效
       for (const [k, p] of state.plans) if (p !== fp && p.state === 'preview') state.plans.delete(k);
     }
@@ -375,8 +439,36 @@ export function applyPicks(reqs: Array<PickRequest & { fieldKey: string }>, pick
   return n;
 }
 
-export async function openForm(sectionKey: string): Promise<void> {
+/** 同页多条经历：一次补齐网页上缺的几份表单，只扫描一次；fill 时接着填这个区块。 */
+export async function addForms(sectionKey: string, count: number, fill = false): Promise<void> {
   if (working()) return;
+  const owner = state;
+  state.busy = true;
+  setPendingFocus(anchorOf(`sec:${sectionKey}`));
+  render();
+  let added = 0;
+  try {
+    await ensureContent();
+    for (; added < Math.min(count, 20); added++) {
+      const r = await send<Extract<Response, { type: 'rc/open-form' }>>({ type: 'rc/open-form', version: MSG_VERSION, adapterId: domId(), sectionKey });
+      if (r.status !== 'opened') break;
+    }
+    if (added < count) toast(added ? `只补出 ${added} 份，还差 ${count - added} 份，网站可能限制了条数` : '没能点开“添加”，请在网页上手动添加后重新扫描', 'warn', 6000);
+    state.busy = false;
+    await doScan();
+    if (fill && added && owner === state && !state.error && canQuickFill()) await fillDefaults([...state.plans.values()].filter((p) => p.sectionKey === sectionKey));
+  } catch (e) {
+    toast(e instanceof Error ? e.message : String(e), 'error');
+  } finally {
+    owner.busy = false;
+    render();
+    setPendingFocus(undefined);
+  }
+}
+
+export async function openForm(sectionKey: string, fill = false): Promise<void> {
+  if (working()) return;
+  const owner = state;
   state.busy = true;
   setPendingFocus(anchorOf(`sec:${sectionKey}`));
   try {
@@ -391,6 +483,8 @@ export async function openForm(sectionKey: string): Promise<void> {
     }
     state.busy = false;
     await doScan();
+    // 原本就展开着的表单可能写着别的内容，先看预览
+    if (fill && r.status === 'opened' && owner === state && !state.error && canQuickFill()) await fillDefaults([...state.plans.values()].filter((p) => p.sectionKey === sectionKey));
   } catch (e) {
     toast(e instanceof Error ? e.message : String(e), 'error');
   } finally {

@@ -41,11 +41,20 @@ export function highestEducation(p: Profile): EducationRecord | undefined {
   return [...(p.education ?? [])].sort((a, b) => (LEVEL_ORDER[b.level] ?? 0) - (LEVEL_ORDER[a.level] ?? 0))[0];
 }
 
+const scoreOf = (p: Profile, cert: string): string | undefined => p.languages?.find((l) => l.certificate === cert)?.score;
+
+/** 单栏的“英语水平”：取档案里最高的一张英语证书；四六级分数写明不到 425 的不算。 */
+function bestEnglish(p: Profile): string | undefined {
+  return ['TEM8', 'CET6', 'TEM4', 'CET4', 'IELTS', 'TOEFL'].find((cert) =>
+    p.languages?.some((l) => l.certificate === cert && !(/^CET/.test(cert) && Number(l.score) < 425)));
+}
+
 const SCOPE_ZH: Record<string, string> = {
   education: '教育经历',
   work: '工作/实习经历',
   projects: '项目经历',
-  campus: '校园经历',
+  studentLeadership: '学生干部经历',
+  socialPractice: '社会实践',
   honors: '荣誉奖励',
   languages: '语言能力',
   certificates: '证书',
@@ -85,6 +94,15 @@ function overseas(record: Record<string, unknown>): boolean {
 export function profileValue(rule: PathRule, ctx: PlanContext, record?: Record<string, unknown>): unknown {
   const p = ctx.profile;
   if (rule.key === 'derived.highestLevel') return highestEducation(p)?.level;
+  if (rule.key === 'derived.highestDegree') return highestEducation(p)?.degree;
+  if (rule.key === 'derived.englishCert') return bestEnglish(p);
+  if (rule.key === 'derived.cet4Score') return scoreOf(p, 'CET4');
+  if (rule.key === 'derived.cet6Score') return scoreOf(p, 'CET6');
+  if (rule.key === 'derived.salary') {
+    const { salaryMin: min, salaryMax: max } = p.intention ?? {};
+    return min || max ? { min, max } : undefined;
+  }
+  if (rule.key === 'education.mainCourses' && record) return Array.isArray(record.mainCourses) && record.mainCourses.length ? record.mainCourses.join('、') : undefined;
   if (rule.key === 'derived.highestSchoolRegion') return highestEducation(p)?.schoolRegion;
   if (rule.key === 'education.isOverseas') {
     // 由档案推出：非内地院校 / 学校所在国家不是中国 → 有；其余按最常见的“无”
@@ -325,6 +343,46 @@ function rankOutcome(f: FieldDescriptor, raw: string, options?: string[]): Value
   };
 }
 
+/** “是否全日制”“是否统招”这类是非题：档案里存的是类型，换成是 / 否。 */
+function yesNoAlias(rule: PathRule, key: string, label: string): string | undefined {
+  const t = coreLabel(label);
+  if (rule.key === 'education.studyMode' && /^(是否(为)?)?全日制$/.test(t)) return key === 'full-time' ? '是' : key === 'part-time' ? '否' : undefined;
+  if (rule.key === 'education.admissionType' && /^(是否(为)?)?统招(统分)?$/.test(t)) return key === 'unified' ? '是' : key === 'non-unified' ? '否' : undefined;
+  return undefined;
+}
+
+const cityName = (r: Region) => r.city || r.province;
+
+/** 期望薪资的选项文字 → [下限, 上限]（元/月）；看不懂或按年、面议的返回 undefined。 */
+export function salaryRange(option: string): [number, number] | undefined {
+  const t = norm(option).replace(/,/g, '');
+  if (/年|面议|不限/.test(t)) return undefined;
+  const nums = [...t.matchAll(/(\d+(?:\.\d+)?)(万|千|k|w)?/g)];
+  if (!nums.length || nums.length > 2) return undefined;
+  const unit = (u?: string) => (u === '万' || u === 'w' ? 10000 : u === '千' || u === 'k' ? 1000 : 1);
+  const last = nums[nums.length - 1][2];
+  const v = nums.map((m) => Number(m[1]) * unit(m[2] ?? (Number(m[1]) < 1000 ? last : undefined)));
+  if (v.some((n) => n !== 0 && n < 500)) return undefined;
+  if (v.length === 2) return v[0] < v[1] ? [v[0], v[1]] : undefined;
+  return /以上|及以上/.test(t) ? [v[0], Infinity] : /以下|及以下|以内/.test(t) ? [0, v[0]] : [v[0], v[0]];
+}
+
+function salaryOutcome(f: FieldDescriptor, raw: { min?: number; max?: number }, options?: string[]): ValueOutcome {
+  const lo = raw.min ?? raw.max!;
+  const hi = raw.max ?? raw.min!;
+  const text = lo === hi ? String(lo) : `${lo}-${hi}`;
+  if (!isChoice(f.kind)) {
+    const v = f.kind === 'number' ? String(lo) : text;
+    return { level: 'medium', candidates: [{ value: { t: 'text', text: v }, display: v }], reasons: [f.kind === 'number' ? '这一栏只能填一个数，先填你的期望下限（元/月）' : '按“下限-上限”（元/月）写入，网站要求别的单位时请改'] };
+  }
+  if (!options?.length) return { level: 'skip', skipReason: 'no-option', display: text, reasons: ['没读到这一栏有哪些薪资档位，请自己选'] };
+  const ranges = options.map((o) => ({ o, r: salaryRange(o) })).filter((x): x is { o: string; r: [number, number] } => !!x.r);
+  const same = ranges.filter((x) => x.r[0] === lo && x.r[1] === hi);
+  const near = same.length ? same : ranges.filter((x) => x.r[0] <= lo && lo < x.r[1]);
+  if (near.length !== 1) return { level: 'skip', skipReason: 'no-option', display: text, reasons: [`档案里的期望是 ${text} 元/月，网页的档位里没有唯一对得上的`] };
+  return { level: 'medium', candidates: [{ value: choiceValue(f.kind, near[0].o), display: near[0].o }], reasons: [same.length ? '和档案里的期望薪资一样' : `档案里的期望是 ${text} 元/月，选了包含你期望下限的一档`] };
+}
+
 function valueFor(rule: PathRule, raw: unknown, f: FieldDescriptor, fr: FieldRule | undefined, ctx: PlanContext, record?: Record<string, unknown>): ValueOutcome {
   const options = f.options ?? fr?.knownOptions;
   const partial = f.options ? !!f.optionsPartial : !!fr?.optionsPartial || !fr?.knownOptions;
@@ -381,14 +439,15 @@ function valueFor(rule: PathRule, raw: unknown, f: FieldDescriptor, fr: FieldRul
     case 'enum':
     case 'derived-highest-level': {
       const key = String(raw);
-      const aliases = aliasesFor(rule.dict, key);
+      const yn = isChoice(f.kind) ? yesNoAlias(rule, key, f.label) : undefined;
+      const aliases = yn ? [...aliasesFor(rule.dict, key), yn] : aliasesFor(rule.dict, key);
       if (f.kind === 'custom-popup') {
         // 网站弹窗（如智联语言证书）：按别名在弹窗里查找名称一致的一项
         return { level: 'high', value: { t: 'popup-pick', names: aliases }, display: displayFor(rule.dict, key), reasons: ['在网站的选择弹窗里找名字一样的一项；找不到就列出相近的给你选'] };
       }
-      const o = enumOutcome(f, aliases, displayFor(rule.dict, key), rule.sensitivity, options, partial, otherAliases(rule.dict, key));
+      const o = enumOutcome(f, aliases, displayFor(rule.dict, key), rule.sensitivity, options, partial, [...otherAliases(rule.dict, key), ...(yn ? [yn === '是' ? '否' : '是'] : [])]);
       if (rule.valueType === 'derived-highest-level' && o.level === 'high') {
-        return { ...o, level: 'medium', derived: true, candidates: o.value ? [{ value: o.value, display: o.display ?? '' }] : undefined, value: undefined, reasons: [...o.reasons, '档案里没直接写，是从教育经历推出来的'] };
+        return { ...o, level: 'medium', derived: true, candidates: o.value ? [{ value: o.value, display: o.display ?? '' }] : undefined, value: undefined, reasons: [...o.reasons, rule.key === 'derived.englishCert' ? '取档案里最高的一张英语证书' : '档案里没直接写，是从教育经历推出来的'] };
       }
       const guessed =
         (rule.key === 'education.admissionType' && record && isBlank(record.admissionType)) ||
@@ -437,6 +496,8 @@ function valueFor(rule: PathRule, raw: unknown, f: FieldDescriptor, fr: FieldRul
         reasons: [`搜索“${last}”，只选择路径以“${segs.join('/')}”结尾且唯一的一项`],
       };
     }
+    case 'salary':
+      return salaryOutcome(f, raw as { min?: number; max?: number }, options);
     case 'school':
       return { level: 'high', value: { t: 'text', text: String(raw) }, display: String(raw), reasons: [] };
     case 'certificate':
@@ -444,6 +505,15 @@ function valueFor(rule: PathRule, raw: unknown, f: FieldDescriptor, fr: FieldRul
     case 'regions': {
       const list = (Array.isArray(raw) ? raw : [raw]).filter((r): r is Region => !!r && typeof r === 'object' && 'province' in r);
       if (!list.length) return { level: 'skip', skipReason: 'no-profile-value', reasons: ['档案中没有期望城市'] };
+      if (f.kind === 'text' || f.kind === 'textarea') {
+        const text = list.map(cityName).join('、');
+        return { level: 'medium', candidates: [{ value: { t: 'text', text }, display: text }], reasons: ['这一栏是文字框，把档案里的期望城市连起来写入'] };
+      }
+      if (isChoice(f.kind)) {
+        const city = cityName(list[0]);
+        const o = enumOutcome(f, [city, regionKey(city), regionKey(city) + '市'], city, rule.sensitivity, options, partial);
+        return o.level === 'high' ? { ...o, level: 'medium', candidates: [{ value: o.value!, display: o.display ?? city }], value: undefined, reasons: [...o.reasons, ...(list.length > 1 ? ['这一栏只能选一个，先选档案里排第一的城市'] : [])] } : o;
+      }
       if (f.kind !== 'cascader') return { level: 'skip', skipReason: 'manual', reasons: [rule.manualNote ?? '请手动选择'] };
       const display = list.map(displayRegion).join('、');
       return { level: 'high', value: { t: 'cascade-multi', paths: list.map(regionPath) }, display, reasons: [`在城市弹窗里逐个选择（${list.length} 个），只选名称一致的项`] };
@@ -493,6 +563,10 @@ function plainText(rule: PathRule, raw: unknown): string | undefined {
       return displayFor(rule.dict, String(raw));
     case 'years':
       return `${Number(raw)}年`;
+    case 'salary': {
+      const v = raw as { min?: number; max?: number };
+      return [v.min, v.max].filter(Boolean).join('-');
+    }
     case 'longtext':
       return Array.isArray(raw) ? (raw.length === 1 ? String(raw[0]) : undefined) : String(raw);
     case 'has-level':

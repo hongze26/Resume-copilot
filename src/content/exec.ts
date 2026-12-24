@@ -1,7 +1,8 @@
 // 执行器：逐项写入、核验、记录撤销日志。执行期间拦截任何表单提交。
 import type { ExecItem, ExecResult } from '../core/plan/types';
 import { norm } from '../core/normalize/text';
-import { ForbiddenActionError, isVisible, setNativeValue, settle } from './dom';
+import { ForbiddenActionError, isVisible, nextFrame, setNativeValue, settle } from './dom';
+import { formItemHasError } from './drivers/antd';
 import { clearControl, closeCategoryModal, closeDropdownOf, drive, isGenericControl, snapshot } from './drivers';
 import { readableDocuments, registry, relocate } from './scan';
 import type { SiteDom } from './site';
@@ -93,7 +94,8 @@ export async function execute(runId: string, items: ExecItem[], onProgress?: (do
       try {
         (el as HTMLElement).scrollIntoView?.({ block: 'center', behavior: 'instant' as ScrollBehavior });
         const r = await drive(el, kind, it.value);
-        await settle(60);
+        await nextFrame();
+        await nextFrame();
         const current = site ? relocate(site, it.fieldKey) : el;
         const after = current ? snapshot(current, kind) : '';
         if (!current || (current !== el && after !== snapshot(el, kind))) {
@@ -116,22 +118,49 @@ export async function execute(runId: string, items: ExecItem[], onProgress?: (do
         clearMark();
       }
     }
-    // 某一项触发整块重画后，前面已写入的控件也会被替换。
-    if (site) for (const entry of log) {
-      if (entry.el.isConnected) continue;
-      const live = relocate(site, entry.key);
-      if (live && snapshot(live, entry.kind) === entry.after) entry.el = live;
-      else {
-        const result = results.find((r) => r.fieldKey === entry.key);
-        if (result?.status === 'ok') Object.assign(result, { status: 'failed', reason: 'verify-failed', undoable: false });
-      }
-    }
+    if (log.length) await recheck(items, log, results, site);
   } finally {
     if (!log.length) undoLogs.delete(runId);
     release();
   }
   onProgress?.(items.length, items.length, '');
   return results;
+}
+
+/**
+ * 整批填完后统一再核一次：单项核验只等两帧，网站延迟回滚、异步校验和整块重画都在这里发现。
+ * 写进去又被清空的重填一次；仍留不住就如实报告，不和网站反复较劲。
+ */
+async function recheck(items: ExecItem[], log: UndoEntry[], results: ExecResult[], site?: SiteDom): Promise<void> {
+  await settle(200);
+  const state = (entry: UndoEntry): 'ok' | 'empty' | 'changed' => {
+    const live = entry.el.isConnected ? entry.el : site && relocate(site, entry.key);
+    if (!live) return 'changed';
+    const now = snapshot(live, entry.kind);
+    if (norm(now) !== norm(entry.after)) return now.trim() === '' && live.isConnected && entry.before.trim() === '' ? 'empty' : 'changed';
+    entry.el = live;
+    entry.after = now;
+    return 'ok';
+  };
+  const resultOf = (key: string) => results.find((r) => r.fieldKey === key);
+  let retried = false;
+  for (const entry of log) {
+    if (resultOf(entry.key)?.status !== 'ok' || state(entry) !== 'empty') continue;
+    const item = items.find((i) => i.fieldKey === entry.key);
+    const live = entry.el.isConnected ? entry.el : site && relocate(site, entry.key);
+    if (!item || !live || !isVisible(live)) continue;
+    const r = await drive(live, entry.kind, item.value).catch(() => undefined);
+    retried = true;
+    if (r?.ok) entry.after = snapshot(live, entry.kind);
+  }
+  if (retried) await settle(200);
+  for (const entry of log) {
+    const result = resultOf(entry.key);
+    const now = state(entry);
+    if (result?.status !== 'ok') continue;
+    if (now !== 'ok') Object.assign(result, { status: 'failed', reason: 'verify-failed', detail: '填上后又被网站改掉了，请核对这一栏', undoable: false });
+    else if (/^(select|remote-select|date|date-range)$/.test(entry.kind) && formItemHasError(entry.el)) Object.assign(result, { status: 'failed', reason: 'verify-failed', detail: '网站提示该项有误' });
+  }
 }
 
 /** 撤销：只恢复“当前值仍等于本次写入值”的字段；用户之后改过的保留。 */

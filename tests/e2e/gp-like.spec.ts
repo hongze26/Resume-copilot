@@ -36,6 +36,11 @@ async function resultsText(panel: Page, key: string): Promise<string[]> {
   return section(panel, key).locator('.results .result').allTextContents();
 }
 
+/** 没填上的项（填上的“中”会列出值供核对，不算失败）。 */
+async function failures(panel: Page, key: string): Promise<string[]> {
+  return section(panel, key).locator('.results .result:not(.result-ok)').filter({ hasText: '：' }).allTextContents();
+}
+
 async function pickCandidate(panel: Page, key: string, label: string | RegExp, index = 0) {
   await row(panel, key, label).first().locator('select').selectOption(String(index));
 }
@@ -65,7 +70,7 @@ test.describe('国聘同结构夹具', () => {
     await exec(page, panel, 'basic');
 
     const res = await resultsText(panel, 'basic');
-    expect(res.filter((r) => r.includes('：'))).toEqual([]); // 没有失败项
+    expect(await failures(panel, 'basic')).toEqual([]); // 没有失败项
     const st = await fixtureState(page);
     expect(st.values.basic).toMatchObject({
       email: 'sample.applicant@example.com',
@@ -115,7 +120,7 @@ test.describe('国聘同结构夹具', () => {
     await edu.getByRole('button', { name: '填写勾选的新增字段' }).click();
     await expect(edu.locator('.additional-fields')).toHaveCount(0);
     let res = await resultsText(panel, 'education');
-    expect(res.filter((r) => r.includes('：'))).toEqual([]);
+    expect(await failures(panel, 'education')).toEqual([]);
     await expect(edu).toContainText('是否专升本');
     let v = (await fixtureState(page)).values.education;
     expect(v).toMatchObject({
@@ -150,7 +155,7 @@ test.describe('国聘同结构夹具', () => {
     await edu.getByRole('button', { name: '填写勾选的新增字段' }).click();
     await expect(edu.locator('.additional-fields')).toHaveCount(0);
     res = await resultsText(panel, 'education');
-    expect(res.filter((r) => r.includes('：'))).toEqual([]);
+    expect(await failures(panel, 'education')).toEqual([]);
     v = (await fixtureState(page)).values.education;
     expect(v).toMatchObject({
       education: '硕士',
@@ -190,7 +195,7 @@ test.describe('国聘同结构夹具', () => {
     await pickCandidate(panel, 'work', '工作内容');
     await exec(page, panel, 'work');
     const res = await resultsText(panel, 'work');
-    expect(res.filter((r) => r.includes('：'))).toEqual([]);
+    expect(await failures(panel, 'work')).toEqual([]);
     const v = (await fixtureState(page)).values.work;
     expect(v).toMatchObject({
       company_name: '示例能源集团财务有限公司',

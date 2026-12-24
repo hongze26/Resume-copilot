@@ -2,7 +2,7 @@
 // 各组件库驱动（antd.ts、element.ts）只处理自己的浮层控件，文本输入统一走这里。
 import { norm } from '../../core/normalize/text';
 import type { FillValue, SkipReason } from '../../core/plan/types';
-import { blurEl, focusEl, isEditable, isTag, safeClick, setNativeValue, settle, text } from '../dom';
+import { blurEl, focusEl, isEditable, isTag, safeClick, setNativeValue, settle, settleUntil, text } from '../dom';
 import { nativeSelectText, radioGroup, radioLabel } from '../scan';
 
 export interface DriverResult {
@@ -66,10 +66,8 @@ export async function fillText(el: Element, value: string): Promise<DriverResult
   setNativeValue(input, value);
   input.dispatchEvent(new Event('change', { bubbles: true }));
   blurEl(input);
-  await settle();
-  const after = input.value;
   // maxlength 截断或格式化（如数字框）
-  if (norm(after) !== norm(value)) {
+  if (!(await settleUntil(() => norm(input.value) === norm(value)))) {
     return fail('verify-failed', '失焦后内容被网站改写或回滚');
   }
   return OK;
@@ -103,7 +101,7 @@ export async function fillNativeDate(el: HTMLInputElement, value: FillValue): Pr
   setNativeValue(el, s);
   el.dispatchEvent(new Event('change', { bubbles: true }));
   blurEl(el);
-  await settle();
+  await settleUntil(() => el.value === s);
   if (!el.validity.valid) return fail('verify-failed', el.validationMessage);
   return el.value === s ? OK : fail('verify-failed', '日期框没有接受这个日期（可能超出了网站允许的范围）');
 }
@@ -122,8 +120,7 @@ export async function fillNativeSelect(el: HTMLSelectElement, target: string, ac
   el.dispatchEvent(new Event('input', { bubbles: true }));
   el.dispatchEvent(new Event('change', { bubbles: true }));
   blurEl(el);
-  await settle();
-  return el.value === opts[0].value ? OK : fail('verify-failed');
+  return (await settleUntil(() => el.value === opts[0].value)) ? OK : fail('verify-failed');
 }
 
 export async function fillNativeRadio(el: HTMLInputElement, target: string, accept?: string[]): Promise<DriverResult> {
@@ -132,16 +129,14 @@ export async function fillNativeRadio(el: HTMLInputElement, target: string, acce
   const hits = group.filter((i) => acc.includes(norm(radioLabel(i))));
   if (hits.length !== 1) return fail('no-option', hits.length > 1 ? '多个选项都相等' : undefined, group.map(radioLabel));
   safeClick(hits[0]);
-  await settle();
-  return hits[0].checked ? OK : fail('verify-failed');
+  return (await settleUntil(() => hits[0].checked)) ? OK : fail('verify-failed');
 }
 
 export async function fillCheckbox(el: Element, checked: boolean): Promise<DriverResult> {
   const input = (isTag(el, 'INPUT') ? el : el.querySelector('input[type=checkbox]')) as HTMLInputElement | null;
   if (!input) return fail('not-supported', '找不到复选框');
   if (input.checked !== checked) safeClick(input);
-  await settle();
-  return input.checked === checked ? OK : fail('verify-failed');
+  return (await settleUntil(() => input.checked === checked)) ? OK : fail('verify-failed');
 }
 
 /** 原生控件当前显示的值（撤销与核验用，只留在 Content Script 内存中）。 */

@@ -243,6 +243,6 @@ export interface Profile {
 }
 
 /** 重复区块的档案集合名。 */
-export type RecordCollection = 'education' | 'work' | 'projects' | 'languages' | 'honors' | 'certificates' | 'skills';
+export type RecordCollection = 'education' | 'work' | 'projects' | 'studentLeadership' | 'socialPractice' | 'languages' | 'honors' | 'certificates' | 'skills';
 
 export const CURRENT_SCHEMA_VERSION = 1 as const;

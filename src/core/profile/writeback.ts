@@ -270,7 +270,7 @@ export function proposeWriteback(profile: Profile, values: PageFieldValue[], ctx
     if (!rule) continue;
     const field = m[2];
     // 派生值（是否涉及该段学历、是否海外）由档案推出，不存回
-    if (field === 'hasLevel' || field === 'isOverseas' || field in pageRecord) continue;
+    if (field === 'hasLevel' || field === 'isOverseas' || field === 'mainCourses' || field in pageRecord) continue;
     if (field === 'period') {
       const parts = f.text.split(/\s*(?:~|～|至|—|–|-{1,2}(?=\s*\d{4}))\s*/).filter(Boolean);
       const s = parts[0] ? parseDate(parts[0]) : null;

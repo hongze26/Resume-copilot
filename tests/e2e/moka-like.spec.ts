@@ -203,7 +203,8 @@ test('没有平台提示（中性类名、弹层预先渲染）：按结构读�
 });
 
 test('大模型挑选：默认不出现；打开开关后逐次确认，只发这一项的字段名、值和选项', async ({ context, extensionId }) => {
-  const profile = sampleProfile() as { basic: { name: string }; contact: { mobile: string; email: string } };
+  const profile = sampleProfile() as { basic: { name: string }; languages: Array<{ certificate: string }>; contact: { mobile: string; email: string } };
+  profile.languages[0].certificate = 'TOEIC'; // 网页选项里没有“托业”
   await setProfile(context, extensionId, profile);
   let calls = 0;
   let sent = '';
@@ -212,12 +213,13 @@ test('大模型挑选：默认不出现；打开开关后逐次确认，只发�
     sent = route.request().postDataJSON().messages[1].content as string;
     const reqs = JSON.parse(sent) as Array<{ i: number; label: string; options: string[] }>;
     // 第一项按选项回答；另外塞一个选项之外的回答和一个不存在的序号，应被丢弃
-    const picks = [...reqs.map((r) => ({ i: r.i, option: r.label === '是否全日制' ? '是' : '不在选项里的文字' })), { i: 99, option: '是' }];
+    const picks = [...reqs.map((r) => ({ i: r.i, option: r.label === '语言证书' ? '其他' : '不在选项里的文字' })), { i: 99, option: '其他' }];
     await route.fulfill({ json: { choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ picks }) } }] } });
   });
   const { page, panel } = await openWithPanel(context, extensionId, MOKA);
   await scan(panel);
-  const edu = panel.locator('.section-card:has(h2:text-is("教育背景"))');
+  const lang = panel.locator('.section-card:has(h2:text-is("语言能力"))');
+  // 是非题本机就能对上，不需要大模型
   expect(await level(panel, '教育背景', '是否全日制')).toBe('高');
   await expect(panel.getByTestId('ai-pick-offer')).toHaveCount(0); // 开关默认关
   await panel.locator('summary', { hasText: '设置' }).click();
@@ -229,7 +231,8 @@ test('大模型挑选：默认不出现；打开开关后逐次确认，只发�
   const dlg = panel.getByTestId('ai-pick');
   await expect(dlg).toBeVisible();
   const payload = (await dlg.getByTestId('ai-pick-payload').textContent()) ?? '';
-  expect(payload).toContain('是否全日制');
+  expect(payload).toContain('语言证书');
+  expect(payload).not.toContain('是否全日制');
   for (const secret of [profile.basic.name, profile.contact.mobile, profile.contact.email]) expect(payload).not.toContain(secret);
   await dlg.getByRole('textbox', { name: 'API 地址' }).fill(`${FIXTURE}/v1`);
   await dlg.getByRole('textbox', { name: '模型名称' }).fill('fixture-model');
@@ -239,11 +242,13 @@ test('大模型挑选：默认不出现；打开开关后逐次确认，只发�
   await expect(dlg).toHaveCount(0, { timeout: 30_000 });
   expect(calls).toBe(1);
   expect(sent).toBe(JSON.stringify(JSON.parse(payload))); // 发出去的就是给用户看的那份
-  expect(await level(panel, '教育背景', '是否全日制')).toBe('中');
-  await expect(row(panel, '教育背景', '是否全日制')).toContainText('大模型从网页的选项里挑了');
-  await edu.getByRole('button', { name: /填写选中/ }).click();
+  expect(await level(panel, '语言能力', '语言证书')).toBe('中');
+  await expect(row(panel, '语言能力', '语言证书')).toContainText('大模型从网页的选项里挑了');
+  await lang.getByRole('button', { name: /填写选中/ }).click();
   await expect(panel.locator('[data-progress]')).toHaveCount(0, { timeout: 120_000 });
-  expect((await values(page)).values['教育背景#0.是否全日制']).toBe('是');
+  expect((await values(page)).values['语言能力#0.语言证书']).toBe('其他');
+  await panel.locator('.section-card:has(h2:text-is("教育背景"))').getByRole('button', { name: /填写选中/ }).click();
+  await expect.poll(async () => (await values(page)).values['教育背景#0.是否全日制'], { timeout: 60_000 }).toBe('是');
 });
 
 test('定制适配器带页面结构提示：中性类名的页面按提示找区块、记录和字段名；提示可在复核窗口里修改', async ({ context, extensionId }) => {

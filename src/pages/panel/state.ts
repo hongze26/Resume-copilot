@@ -67,6 +67,8 @@ export function initialState() { return {
   doneRecords: new Set<string>(),
   diagReport: '' as string,
   pageNote: '',
+  /** 底部“下一个待填”：还空几项、正在看哪一项 */
+  pending: undefined as { left: number; required: number; key?: string; label?: string; isRequired?: boolean; copyText?: string; copyLabel?: string } | undefined,
   pageRevision: 0,
 }; }
 /** 当前标签页的状态。切换标签页时整体替换（setState），其他模块通过 import 读到的是最新值。 */
@@ -145,5 +147,6 @@ export function resetPageState(note: string) {
   state.currentValues = {};
   state.error = '';
   state.diagReport = '';
+  state.pending = undefined;
   state.pageNote = note;
 }

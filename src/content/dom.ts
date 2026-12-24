@@ -24,6 +24,32 @@ export async function settle(ms = 150): Promise<void> {
   await sleep(ms);
 }
 
+/** 条件一成立就往下走，最多等 ms；返回条件最后是否成立。 */
+export async function until(ok: () => unknown, ms: number): Promise<boolean> {
+  const end = Date.now() + ms;
+  while (!ok()) {
+    if (Date.now() >= end) return false;
+    await nextFrame();
+  }
+  return true;
+}
+
+/**
+ * 写入后的核验：等 ok 成立并撑过约两帧，最多等 ms。
+ * 网站更晚才回滚的，由 exec.ts 在整批填完后统一再核一次。
+ */
+export async function settleUntil(ok: () => unknown, ms = 150): Promise<boolean> {
+  const end = Date.now() + ms;
+  await nextFrame();
+  await nextFrame();
+  for (;;) {
+    if (!(await until(ok, end - Date.now()))) return false;
+    await nextFrame();
+    await nextFrame();
+    if (ok()) return true;
+  }
+}
+
 export class TimeoutError extends Error {
   constructor(what: string) {
     super(`等待超时：${what}`);
@@ -60,18 +86,18 @@ export function waitFor<T>(fn: () => T | null | undefined | false, timeout = 500
   });
 }
 
-/** 等到 fn() 的返回值连续 stableMs 不变。 */
-export async function waitStable<T>(fn: () => T, stableMs = 300, timeout = 8000): Promise<T> {
+/** 等到 fn() 的返回值连续 stableMs 不变；quick 成立（如已出现唯一相等的选项）时只需稳定 50ms。 */
+export async function waitStable<T>(fn: () => T, stableMs = 300, timeout = 8000, quick?: () => boolean): Promise<T> {
   const start = Date.now();
   let last = JSON.stringify(fn());
   let lastChange = Date.now();
   while (Date.now() - start < timeout) {
-    await sleep(60);
+    await sleep(20);
     const cur = JSON.stringify(fn());
     if (cur !== last) {
       last = cur;
       lastChange = Date.now();
-    } else if (Date.now() - lastChange >= stableMs) {
+    } else if (Date.now() - lastChange >= (quick?.() ? 50 : stableMs)) {
       return fn();
     }
   }
@@ -124,7 +150,7 @@ export async function waitOverlaysClosed(selector: string, hiddenClass: string, 
   while (Date.now() - start < ms) {
     const any = Array.from(document.querySelectorAll(selector)).some((d) => !d.classList.contains(hiddenClass) && isVisible(d));
     if (!any) return;
-    await sleep(40);
+    await nextFrame();
   }
 }
 

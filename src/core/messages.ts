@@ -23,7 +23,7 @@ export type Request =
   /** hints：定制适配器带的页面结构提示（content/platform），页面收到后再校验一次 */
   | { type: 'rc/scan'; version: 1; adapterId: string; sectionKey?: string; hints?: SerialHints }
   | { type: 'rc/attach'; version: 1; key: string; name: string; mime: string; data: string }
-  | { type: 'rc/read-fields'; version: 1; keys: string[] }
+  | { type: 'rc/read-fields'; version: 1; keys: string[]; /** 只问填没填：有内容返回 '1'，空返回 '' */ presence?: boolean }
   | { type: 'rc/probe'; version: 1; keys: string[] }
   | { type: 'rc/exec'; version: 1; runId: string; items: ExecItem[] }
   | { type: 'rc/undo'; version: 1; runId?: string }
@@ -32,7 +32,7 @@ export type Request =
   | { type: 'rc/diagnose'; version: 1; adapterId: string }
   | { type: 'rc/scroll-to'; version: 1; adapterId: string; sectionKey: string }
   /** 把网页滚到某个已扫描的字段并闪一下框，方便本人找到它 */
-  | { type: 'rc/locate'; version: 1; adapterId: string; fieldKey: string };
+  | { type: 'rc/locate'; version: 1; adapterId: string; fieldKey: string; /** 顺便把光标放进文字框（日期、下拉不放，免得弹层自己打开） */ focus?: boolean };
 
 export type Response =
   | { ok: true; type: 'rc/ping'; version: number; documentId: string }
